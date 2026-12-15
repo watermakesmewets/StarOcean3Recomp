@@ -43,6 +43,20 @@ struct Search {
     std::set<std::uint32_t> served;
 };
 
+// A packed function starts after a return or its delay slot, with zero padding skipped. Other pointer targets are not entries.
+template <typename Word>
+bool function_start_after_return(Word word, std::uint32_t target) {
+    constexpr std::uint32_t kJrRa = 0x03E00008u;
+    std::uint32_t at = target;
+    for (int pad = 0; pad < 9; ++pad) {
+        if (at < 8) return false;
+        at -= 4;
+        if (const std::uint32_t value = word(at)) return value == kJrRa || word(at - 4) == kJrRa;
+    }
+    return false;
+}
+
 Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entries, const std::set<std::uint32_t> &dynamic = {}, const Search &search = {});
+bool tentative_entry(const Image &image, std::uint32_t target);
 
 }

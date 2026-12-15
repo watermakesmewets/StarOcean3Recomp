@@ -128,7 +128,7 @@ constexpr std::uint64_t kRegsLow = 0xA8F000041FF037FFull, kRegsHigh = 0x80000007
 bool exists(std::uint32_t reg) { return reg < 64 ? ((kRegsLow >> reg) & 1u) : reg < 128 && ((kRegsHigh >> (reg - 64)) & 1u); }
 
 // The first of each is also printed at once: a run that freezes later never reaches stats().
-void note(Odd &o, int path, std::uint32_t reg, char how, std::uint32_t address) {
+void note(Odd &o, int path, std::uint32_t reg, char how, std::uint32_t address, const Reg128 *bad = nullptr) {
     if (o.count++) return;
     o.frame = gs::present_frame();
     o.reg = reg;
@@ -143,6 +143,8 @@ void note(Odd &o, int path, std::uint32_t reg, char how, std::uint32_t address) 
     else
         std::fprintf(stderr, "[gif] path %d: an XGKICK packet did not end within VU1's data memory about frame %u (kicked at 0x%03X, last tag %016llX %016llX)\n",
                      path, o.frame, address, static_cast<unsigned long long>(o.tag[1]), static_cast<unsigned long long>(o.tag[0]));
+    static const bool trace_bad = std::getenv("PS2_TRACE_GIF_BAD") != nullptr;
+    if (trace_bad && path == 1 && how == 'a' && bad && !gs::queue::active()) vu::trace_bad_kick(reg, bad->d[0], bad->d[1]);
 }
 
 struct GsSink {
@@ -157,7 +159,7 @@ struct GsSink {
     void packed(std::uint32_t reg, const Reg128 &q) {
         // 0xB is the one PACKED descriptor the GS manual leaves reserved; 0xE is A+D, whose address byte must name a register.
         if ((reg == 0xEu && !exists(static_cast<std::uint32_t>(q.d[1]) & 0xFFu)) || reg == 0xBu) [[unlikely]]
-            note(g_missing[path], path, reg == 0xEu ? static_cast<std::uint32_t>(q.d[1]) & 0xFFu : reg, reg == 0xEu ? 'a' : 'p', 0);
+            note(g_missing[path], path, reg == 0xEu ? static_cast<std::uint32_t>(q.d[1]) & 0xFFu : reg, reg == 0xEu ? 'a' : 'p', 0, &q);
         gs::write_packed(reg, q);
     }
     // True when none of the tag's descriptors is A+D (0xE, whose address is checked qword by qword) or the reserved 0xB: its data can then

@@ -419,8 +419,28 @@ bool compile_and_link(const Job &job, Timing &timing) {
     bool ok = true;
     auto t = Clock::now();
     const auto reap = [&] {
-        auto [process, index] = running.front();
-        running.erase(running.begin());
+        std::size_t pick = 0;
+#ifdef _WIN32
+        if (running.size() > 1) {
+            HANDLE handles[MAXIMUM_WAIT_OBJECTS];
+            const DWORD count = static_cast<DWORD>(std::min<std::size_t>(running.size(), MAXIMUM_WAIT_OBJECTS));
+            for (DWORD i = 0; i < count; ++i) handles[i] = running[i].first.handle;
+            for (;;) {
+                const DWORD w = WaitForMultipleObjects(count, handles, FALSE, 250);
+                if (w >= WAIT_OBJECT_0 && w < WAIT_OBJECT_0 + count) {
+                    pick = static_cast<std::size_t>(w - WAIT_OBJECT_0);
+                    break;
+                }
+                watch_priority(t, job);
+                if (job.cancel && job.cancel->load()) {
+                    for (auto &[proc, idx] : running) kill_process(proc);
+                    break;
+                }
+            }
+        }
+#endif
+        auto [process, index] = running[pick];
+        running.erase(running.begin() + static_cast<std::ptrdiff_t>(pick));
         const int code = wait_for(process, [&] {
             watch_priority(t, job);
             if (job.cancel && job.cancel->load()) kill_process(process);

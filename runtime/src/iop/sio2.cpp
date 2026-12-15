@@ -60,6 +60,7 @@ struct Dma {
 
 constexpr std::uint32_t kPageBytes = 528, kPages = 0x4000, kBlockPages = 16;
 constexpr std::size_t kCardBytes = static_cast<std::size_t>(kPageBytes) * kPages;
+std::atomic<ps2::CardPageWatch> g_page_watch{nullptr};  // set_card_page_watch
 
 struct Card {
     bool present = false;
@@ -593,7 +594,10 @@ void memory_card(std::size_t at, std::uint32_t out_size) {
         c.address = static_cast<std::size_t>(std::min(page, kPages - 1)) * kPageBytes;
         if (trace) std::fprintf(stderr, "[mc] %s page %u (frame %llu)\n", cmd == 0x21 ? "erase" : cmd == 0x22 ? "write" : "read", page, static_cast<unsigned long long>(ps2::frames_run()));
         if (cmd == 0x22) ++c.writes;
-        if (cmd == 0x23) ++c.reads;
+        if (cmd == 0x23) {
+            ++c.reads;
+            if (const ps2::CardPageWatch watch = g_page_watch.load(std::memory_order_acquire)) watch(page, c.data.data() + c.address, false);
+        }
         ack(2);
         break;
     }
@@ -621,7 +625,12 @@ void memory_card(std::size_t at, std::uint32_t out_size) {
         break;
     case 0x42: {
         const std::size_t len = in.size() > 2 ? in[2] : 0;
+        const std::size_t before = c.address;
         for (std::size_t i = 0; i < len && 3 + i < in.size() && c.address < kCardBytes; ++i) c.data[c.address++] = in[3 + i];
+        // the page's 512 data bytes are all in (its 16 spare bytes come after them)
+        if (before % kPageBytes < 512 && c.address % kPageBytes >= 512 && c.address > before)
+            if (const ps2::CardPageWatch watch = g_page_watch.load(std::memory_order_acquire))
+                watch(static_cast<std::uint32_t>(before / kPageBytes), c.data.data() + before / kPageBytes * kPageBytes, true);
         c.dirty = true;
         c.quiet = 0;
         // the answer is 2B, the terminator, the filler, and the terminator again as the last byte (ps2tek; mcman only looks at the last)
@@ -967,6 +976,8 @@ namespace ps2 {
 void flush_memory_card(bool hurry) { iop::sio2::flush_cards_now(hurry); }
 
 bool memory_card_image(std::vector<std::uint8_t> &out, bool wait) { return iop::sio2::card_image(out, wait); }
+
+void set_card_page_watch(CardPageWatch watch) { iop::sio2::g_page_watch.store(watch, std::memory_order_release); }
 
 // The crash path of the host (host/main.cpp declares it; see save_card_after_crash above for what it does and returns).
 int save_memory_card_after_crash(const char **where) { return iop::sio2::save_card_after_crash(where); }

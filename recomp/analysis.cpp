@@ -301,4 +301,19 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
     return p;
 }
 
+bool tentative_entry(const Image &image, std::uint32_t target) {
+    Program p;
+    p.base = UINT32_MAX;
+    for (const auto &segment : image.segments()) {
+        if (!segment.executable) continue;
+        p.base = std::min(p.base, segment.address & ~3u);
+        p.end = std::max<std::uint32_t>(p.end, segment.address + static_cast<std::uint32_t>(segment.bytes.size()));
+    }
+    if (p.base == UINT32_MAX) return false;
+    p.end &= ~3u;
+    p.code.assign((p.end - p.base) >> 2, 0);
+    Explorer explorer(image, p, {});
+    return explorer.tentative(target);
+}
+
 }

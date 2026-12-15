@@ -9,6 +9,8 @@
 
 #include "big_stack_thread.hpp"
 #ifdef PS2_WINDOW
+#include "ps2/memory.hpp"
+#include "so3_voice.hpp"
 #include "window.hpp"
 #endif
 #ifdef PS2_PROFILE
@@ -111,9 +113,10 @@ std::string disc_serial(const std::string &path) {
 int usage() {
     std::fprintf(stderr,
                  "usage: ps2run [elf] [--arg text]... [--frames n] [--ntsc] [--misses file]\n"
-                 "              [--disc image.iso] [--memcard card.ps2] [--pal | --ntsc] [--trace-syscalls] [--trace-io] [--trace-threads]\n"
+                 "              [--disc image.iso] [--disc2 second.iso] [--memcard card.ps2] [--pal | --ntsc] [--trace-syscalls] [--trace-io] [--trace-threads]\n"
                  "              [--trace-iop] [--trace-iop-hle] [--frames-dir dir] [--frame-every n] [--frame-at n]...\n"
                  "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
+                 "              [--control port]   (local control port for a program that plays: docs/control-port.md)\n"
                  "              [--save-state frame:file] [--load-state file|newest] [--quick-dir dir] [--widescreen] [--patches file]\n"
                  "              [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n");
     return 2;
@@ -773,6 +776,7 @@ int main(int argc, char **argv) {
         else if (a == "--trace-io") ps2::g_options.trace_io = true;
         else if (a == "--trace-threads") ps2::g_options.trace_threads = true;
         else if (a == "--disc" && i + 1 < argc) ps2::g_options.disc_path = argv[++i];
+        else if (a == "--disc2" && i + 1 < argc) ps2::g_options.disc2_path = argv[++i];  // the second disc, for Change disc (F1 menu)
         else if (a == "--game-dir" && i + 1 < argc) given_game_dir = argv[++i];
         else if (a == "--memcard" && i + 1 < argc) ps2::g_options.memcard_path = argv[++i];
         else if (a == "--trace-iop") ps2::g_options.trace_iop_modules = true;
@@ -806,10 +810,12 @@ int main(int argc, char **argv) {
         else if (a == "--no-record") no_record = true;
         else if (a == "--replay" && i + 1 < argc) ps2::g_options.replay_path = argv[++i];
         else if (a == "--replay-continue") ps2::g_options.replay_continue = true;
+        else if (a == "--control" && i + 1 < argc) ps2::g_options.control_port = std::atoi(argv[++i]);
         else if (a == "--rtc" && i + 1 < argc) ps2::g_options.rtc_epoch = std::strtoull(argv[++i], nullptr, 10);
         else if (a == "--quick-dir" && i + 1 < argc) ps2::g_options.quick_dir = argv[++i];
         else return usage();
     }
+    if (ps2::g_options.disc2_path.empty()) ps2::g_options.disc2_path = ps2::os::env("PS2_DISC2");  // the other way to name the second disc
 #ifdef PS2_WINDOW
     if (use_self_bundle && !window && ps2::g_options.max_frames == 0) window = true;  // a double-click plays
 #endif
@@ -972,6 +978,13 @@ int main(int argc, char **argv) {
     if (window) {
         log_machine();
         return run_window(emulate);
+    }
+    if ((!ps2::os::env("PS2_SO3_VOICE_DEBUG").empty() && ps2::os::env("PS2_SO3_VOICE_DEBUG") != "0") ||
+        !ps2::os::env("PS2_SO3_VOICE_PACK").empty()) {
+        ps2::so3_voice::init();
+        ps2::g_options.on_vblank = [] {
+            ps2::so3_voice::poll(ps2::g_ram, 0, false, ps2::frames_run());
+        };
     }
 #endif
     // PS2_THREADS=1: a headless run with the three threads of a window run (emulation, vector units, drawing) so that replays and

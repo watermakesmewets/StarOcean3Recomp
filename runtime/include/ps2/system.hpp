@@ -48,6 +48,7 @@ struct Options {
     std::uint64_t max_frames = 0;
     std::string misses_path;
     std::string disc_path;
+    std::string disc2_path;  // --disc2 or PS2_DISC2: the second disc of a multi-disc game, for "Change disc" in the F1 menu
     bool trace_iop_modules = false;
     bool trace_iop_hle = false;
     std::string frames_dir;
@@ -55,6 +56,7 @@ struct Options {
     std::vector<std::uint64_t> frame_capture_frames; // additional exact frames requested by --frame-at
     bool sync_pictures = false;  // render_pending reads each picture back at once instead of a picture or two later (headless runs with threads)
     std::vector<Press> presses;
+    int control_port = 0;  // --control <port> (or PS2_CONTROL_PORT): the local control port for a program that plays (runtime/src/control.hpp)
     std::vector<AxisPress> axis_presses;
     std::vector<Patch> patches;
     std::function<void()> on_vblank;
@@ -165,6 +167,7 @@ bool load_patches(const std::string &path);
 double gpu_busy_ms();
 void browser_yield();
 std::uint64_t frames_run();
+bool control_paused();  // the control port (--control) holds the game still (a play-testing program thinking)
 std::uint64_t primitives_drawn();
 // pad 0 is the first controller port, pad 1 the second, which starts unplugged
 void set_pad_buttons(std::uint16_t pressed, int pad = 0);
@@ -181,13 +184,18 @@ void flush_memory_card(bool hurry = false);
 // A copy of the memory card as the game sees it now (the file may be up to 50 frames behind). false when no card is in use. With
 // wait false the card is given up after a moment if a card command holds it.
 bool memory_card_image(std::vector<std::uint8_t> &out, bool wait);
+// Told about every memory card page the game reads (when it asks for the page) and writes (when its 512 data bytes are in): the page
+// number and its 512 data bytes. Called on the emulation thread with the card held, so it must be quick (look, copy, return). A game's
+// own layer (host/so3_quests.cpp) uses it to see which save was loaded or written. nullptr: nothing is told.
+using CardPageWatch = void (*)(std::uint32_t page, const std::uint8_t *data, bool written);
+void set_card_page_watch(CardPageWatch watch);
 // For a crash handler (runtime/src/iop/sio2.cpp): the newest card goes to "<card>.crash.ps2" beside the card file, never over it.
 // Returns 0 when the card had not changed since it was last written, 1 when the copy was written (`where`, if not null, names it),
 // 2 when the card was busy, 3 when the copy could not be written. It prints nothing.
 int save_memory_card_after_crash(const char **where);
 
 // --- Keys of a window run (docs/play-keys.md): F5 quick save, F8 quick load, F9 problem report ---
-enum class QuickKey { save, load, report };
+enum class QuickKey { save, load, report, disc };
 // Asks for it; any thread may call this. The emulation does the work at the next frame boundary.
 void quick_request(QuickKey key);
 // What the player should be told. kind: 0 working on it, 1 saved, 2 loaded, 3 report written, 4 trouble. Returns the newest message
@@ -197,6 +205,8 @@ struct QuickNotice {
     int kind = 0;
 };
 bool quick_notice(QuickNotice &notice);
+void set_live_compile_status(const char *msg);
+const char *live_compile_status();
 // The window thread calls this in its loop: a request the emulation does not answer (the game hangs inside the runner) is given up
 // after a few seconds, and an F9 is then answered from the window thread, without a save state.
 void quick_watchdog();

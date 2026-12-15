@@ -47,6 +47,7 @@ constexpr Info kInfo[ActionCount] = {
     {"select", ""},
     {"roll", "roll: while it is held, the walk keys push the right stick as well, which is God of War's evade roll"},
     {"rage", "one key that presses L3 and R3 together (God of War's rage)"},
+    {"circle_light", "Circle pressed lightly (about a third): for games that tell a light press from a hard one, such as Star Ocean 3's flute in the Barr Mountains"},
     {"help", "a key that shows the key card at once (none by default: F1 opens the quick menu, whose Keys entry shows the card)"},
     {"menu", "another key for the quick menu (none by default: F1 opens it; on a controller: hold Select, then press Start, or press the Guide button)"},
 };
@@ -192,6 +193,7 @@ Config defaults() {
     set(Select, {SDL_SCANCODE_TAB, SDL_SCANCODE_BACKSPACE});
     set(Roll, {SDL_SCANCODE_LCTRL, kMouseX1});
     set(Rage, {SDL_SCANCODE_V});
+    set(LightCircle, {SDL_SCANCODE_G});
     set(Help, {});  // H used to be the key card; it was easy to hit by mistake, F1 opens the quick menu now
     set(Menu, {});
     return c;
@@ -417,6 +419,7 @@ std::string card_text(const Config &c) {
     line("L2 (magic)", list(c, L2));
     line("R2 (sub-weapon)", list(c, R2));
     line("Rage (L3 and R3 together)", list(c, Rage));
+    line("Circle, light press (pressure games)", list(c, LightCircle));
     line("Start (pause, press start)", list(c, Start));
     line("Select", list(c, Select));
     line("D-pad (menus)", list(c, DpadUp) + ", " + list(c, DpadDown) + ", " + list(c, DpadLeft) + ", " + list(c, DpadRight));
@@ -425,6 +428,7 @@ std::string card_text(const Config &c) {
     if (!c.inputs[Menu].empty()) t += "; also " + list(c, Menu);
     t += "\nOn a controller: hold Select, then press Start (or press the Guide button)\n";
     t += "F5 quick save   F8 quick load   F9 something is wrong   F11 full screen\n";
+    t += "Page Down, or Select + R1 on a controller: the cheats page of the quick menu (Star Ocean 3)\n";
     t += "F2 picture look, now: " + std::string(look_name(c.look < 0 ? kDefaultLook : c.look)) + " (sharp + smooth edges, sharp, crisp, crisp + smooth edges, soft, soft + smooth edges)\n";
     t += "On some laptops the F keys need the Fn key held down: Fn + F1 opens the quick menu. The buttons below work without Fn.\n";
     if (!c.inputs[Help].empty()) t += "This card at once: " + list(c, Help) + "\n";
@@ -435,7 +439,7 @@ const char *action_label(int action) {
     static const char *const labels[kChangeableCount] = {
         "D-pad Up", "D-pad Down", "D-pad Left", "D-pad Right", "Left stick Up", "Left stick Down", "Left stick Left", "Left stick Right",
         "Right stick Up", "Right stick Down", "Right stick Left", "Right stick Right", "Cross", "Circle", "Square", "Triangle",
-        "L1", "R1", "L2", "R2", "L3", "R3", "Start", "Select", "Roll", "Rage (L3 + R3)"};
+        "L1", "R1", "L2", "R2", "L3", "R3", "Start", "Select", "Roll", "Rage (L3 + R3)", "Circle (light press)"};
     return action >= 0 && action < kChangeableCount ? labels[action] : action_name(action);
 }
 

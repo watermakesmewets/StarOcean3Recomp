@@ -17,7 +17,7 @@ using Clock = std::chrono::steady_clock;
 
 constexpr std::size_t kKeepQuick = 20;           // quick saves kept in the states folder
 constexpr std::size_t kReportLines = 300;        // lines of the log in a report
-constexpr unsigned kSave = 1, kLoad = 2, kReport = 4, kHang = 8;  // kHang: only for tests, see test_keys()
+constexpr unsigned kSave = 1, kLoad = 2, kReport = 4, kHang = 8, kSwap = 16;  // kHang: only for tests, see test_keys(); kSwap: Change disc
 constexpr std::int64_t kGiveUpMs = 4000;         // a request the emulation has not answered in this time is dropped (the game hangs)
 
 std::atomic<unsigned> g_requests{0};
@@ -332,6 +332,7 @@ void record_start(const fs::path &file, const fs::path &state, CardAt card_at) {
     if (g_options.disc_program) g_rec.buffer += "disc-program 1\n";
     if (!g_options.game_dir.empty()) g_rec.buffer += "game-dir " + g_options.game_dir + "\n";
     if (!g_options.disc_path.empty()) g_rec.buffer += "disc " + g_options.disc_path + "\n";
+    if (!g_options.disc2_path.empty()) g_rec.buffer += "disc2 " + g_options.disc2_path + "\n";  // for scripts/replay.py: a swap in the recording needs it
     if (state.empty()) g_rec.buffer += "start power-on frame 0\n";
     else g_rec.buffer += "start state " + os::utf8(state.filename()) + " frame " + std::to_string(g_frames) + "\n";
     g_rec.buffer += "recorded " + stamp() + "\n";
@@ -372,6 +373,7 @@ struct Replay {
     std::uint64_t chain = 0;
     std::map<std::uint64_t, std::vector<std::pair<int, PadSample>>> pads;
     std::map<std::uint64_t, std::uint32_t> checks;
+    std::map<std::uint64_t, std::vector<std::uint32_t>> discs;  // 0 = menu eject, 1/2 = insert --disc/--disc2 at that frame
 };
 Replay g_rep;
 
@@ -380,6 +382,8 @@ void replay_end(int status, const std::string &why) {
     g_rep.finished = true;
     halt(why);
 }
+
+void replay_disc_at(std::uint64_t frame);
 
 // the pad states of this frame (system.cpp, latch_pads)
 void pads_hook(PadSample (&pads)[2], unsigned &apply) {
@@ -401,6 +405,7 @@ void pads_hook(PadSample (&pads)[2], unsigned &apply) {
                 pads[entry.first] = entry.second;
                 apply |= 1u << entry.first;
             }
+        replay_disc_at(g_frames);
         return;
     }
     if (!g_rec.file) return;
@@ -583,6 +588,119 @@ std::string card_note(const fs::path &state_file) {
     std::fprintf(stderr, "[state]       The card was not changed, so saves made since then stay on it. To go back to the card of that\n");
     std::fprintf(stderr, "[state]       moment, close the game and copy %s over %s.\n", os::utf8(copy).c_str(), g_options.memcard_path.c_str());
     return "memory card left as it is";
+}
+
+// ---- Change disc (the F1 menu), a disc change while the game runs (docs/disc-boot.md, "A second disc") ----
+// The first request ejects the medium and schedules the other image 60 vblanks later; another request inserts it immediately.
+// Recordings contain the exact eject and successful insert operations, not a request whose result depends on the current tray.
+
+constexpr std::uint64_t kSwapOpenFrames = 60;
+std::uint64_t g_swap_frame = 0;  // absolute frame of the timed insert, 0 without one
+std::string g_swap_path;
+
+std::string second_disc() { return g_options.disc2_path; }
+
+std::string file_name(const std::string &path) { return os::utf8(os::path(path).filename()); }
+
+bool same_image(const std::string &a, const std::string &b) {
+    if (a.empty() || b.empty()) return false;
+    if (a == b) return true;
+    std::error_code error;
+    const fs::path pa = fs::absolute(os::path(a), error).lexically_normal();
+    const fs::path pb = fs::absolute(os::path(b), error).lexically_normal();
+    if (!error && !pa.empty() && pa == pb) return true;
+    return fs::equivalent(pa, pb, error) && !error;  // the same file under another name or case
+}
+
+std::string other_disc() {
+    const std::string second = second_disc();
+    if (second.empty()) return {};
+    return same_image(disc::path(), second) ? g_options.disc_path : second;
+}
+
+void record_disc(std::uint64_t frame, std::uint32_t which) {
+    if (!g_rec.file) return;
+    char line[64];
+    if (which) std::snprintf(line, sizeof line, "insert %llu %u\n", static_cast<unsigned long long>(frame), which);
+    else std::snprintf(line, sizeof line, "swap %llu\n", static_cast<unsigned long long>(frame));
+    g_rec.buffer += line;
+}
+
+bool put_in(const std::string &path, std::uint64_t frame) {
+    if (path.empty()) {
+        notice(4, "No second disc: start with --disc2 <image>");
+        return false;
+    }
+    if (!disc::insert(path)) {
+        notice(4, "Cannot open " + file_name(path) + "; the tray stays as it was");
+        return false;
+    }
+    record_disc(frame, same_image(path, g_options.disc2_path) ? 2u : 1u);
+    g_swap_frame = 0;
+    g_swap_path.clear();
+    notice(1, "Disc changed: " + file_name(path) + " (the drive detects it for 30 vblanks)");
+    return true;
+}
+
+void change_disc_at(std::uint64_t frame) {
+    if (g_swap_frame || disc::tray() != disc::Tray::closed) {
+        g_swap_frame = 0;
+        put_in(g_swap_path.empty() ? other_disc() : g_swap_path, frame);
+        return;
+    }
+    const std::string next = other_disc();
+    if (next.empty()) {
+        notice(4, "No second disc: start with --disc2 <image>");
+        return;
+    }
+    g_swap_path = next;
+    g_swap_frame = frame + kSwapOpenFrames;
+    disc::eject();
+    record_disc(frame, 0);
+    notice(0, "Tray open: " + file_name(next) + " goes in in 60 vblanks (Change disc again: now)");
+}
+
+void change_disc() { change_disc_at(g_frames); }
+
+void disc_state_at(state::Stream &s, std::uint64_t frame) {
+    if (s.version() < 11) {
+        if (s.loading()) {
+            g_swap_frame = 0;
+            g_swap_path.clear();
+        }
+        return;
+    }
+    std::uint64_t left = g_swap_frame ? (g_swap_frame > frame ? g_swap_frame - frame : 1) : 0;
+    std::string path = g_swap_path;
+    s.tag("swap");
+    s.pod(left);
+    s.str(path);
+    if (!s.loading()) return;
+    if ((left && path.empty()) || left > std::numeric_limits<std::uint64_t>::max() - frame)
+        throw std::runtime_error("invalid pending disc insert in save state");
+    g_swap_frame = left ? frame + left : 0;
+    g_swap_path = std::move(path);
+}
+
+void disc_state(state::Stream &s) { disc_state_at(s, g_frames); }
+
+void replay_disc_at(std::uint64_t frame) {
+    if (!g_rep.active || g_rep.finished) return;
+    const auto it = g_rep.discs.find(frame);
+    if (it == g_rep.discs.end()) return;
+    for (const std::uint32_t which : it->second) {
+        g_swap_frame = 0;
+        g_swap_path.clear();
+        if (!which) {
+            disc::eject();
+            continue;
+        }
+        const std::string &path = which == 1 ? g_options.disc_path : g_options.disc2_path;
+        if (which > 2 || path.empty() || !disc::insert(path)) {
+            replay_end(5, "a recorded disc could not be inserted");
+            return;
+        }
+    }
 }
 
 void save() {
@@ -827,6 +945,7 @@ std::string report_info(bool emergency, const fs::path &dir, bool has_state, boo
     add("program:", g_options.program_path);
     add("command line:", g_options.command_line);
     add("memory card:", g_options.memcard_path.empty() ? "none" : g_options.memcard_path);
+    add("second disc:", second_disc().empty() ? "none" : second_disc());
     add("report folder:", os::utf8(dir));
     t += "\nfiles:\n";
     t += has_state ? "    report.state       the machine at that moment (ps2run <program> --load-state report.state)\n" : "    (no save state)\n";
@@ -937,8 +1056,9 @@ struct TestKey {
     bool done = false;  // pressed once only: a load goes back in time and would press it again
 };
 
-// PS2_TEST_KEYS=<frame>:<save|load|report|hang>[,<frame>:<key>...] presses the keys at those frames, for tests without a window. "hang"
-// makes the emulation thread stand still for 12 seconds, to see what the window does when the game hangs. Not for players.
+// PS2_TEST_KEYS=<frame>:<save|load|report|hang|swap>[,<frame>:<key>...] presses the keys at those frames, for tests without a window. "hang"
+// makes the emulation thread stand still for 12 seconds, to see what the window does when the game hangs; "swap" is the F1 menu's
+// Change disc (the tray opens at that frame, the other disc goes in a second later). Not for players.
 std::vector<TestKey> &test_keys() {
     static std::vector<TestKey> keys = [] {
         std::vector<TestKey> list;
@@ -951,7 +1071,7 @@ std::vector<TestKey> &test_keys() {
             const std::size_t colon = item.find(':');
             if (colon != std::string::npos) {
                 const std::string what = item.substr(colon + 1);
-                const unsigned bits = what == "save" ? kSave : what == "load" ? kLoad : what == "report" ? kReport : what == "hang" ? kHang : 0u;
+                const unsigned bits = what == "save" ? kSave : what == "load" ? kLoad : what == "report" ? kReport : what == "hang" ? kHang : what == "swap" ? kSwap : 0u;
                 if (bits) list.push_back({std::strtoull(item.c_str(), nullptr, 10), bits});
             }
             at = end + 1;
@@ -981,6 +1101,8 @@ bool vblank_tick() {
             }
             if (g_requests.fetch_or(k.bits) == 0) g_asked_at.store(now_ms());
         }
+    // the disc that waits beside the console goes in now (the tray was opened kSwapOpenFrames ago): asked like a key, served at the safe point
+    if (g_swap_frame && g_frames >= g_swap_frame && g_requests.fetch_or(kSwap) == 0) g_asked_at.store(now_ms());
     return g_requests.load(std::memory_order_relaxed) != 0;
 }
 
@@ -989,6 +1111,7 @@ void service() {
     const unsigned want = g_requests.exchange(0);
     if (!want) return;
     const auto start = Clock::now();
+    if (want & kSwap) change_disc();
     if (want & kReport) report(false);
     if (want & kSave) save();
     if (want & kLoad) load();
@@ -1009,7 +1132,8 @@ int replay_status() { return quick::g_rep.status; }
 void record_begin_run() { quick::record_run_start(); }
 
 // Reads the file named by --replay: lines "p1|p2 <frame> <buttons hex> <rx> <ry> <lx> <ly> <l2> <r2> <connected>", "h <frame> <hash>",
-// "start state <name> frame <n>" / "start power-on frame 0", "e <frame>"; other lines are the header or comments.
+// "start state <name> frame <n>" / "start power-on frame 0", "swap <frame>" (menu eject), "insert <frame> <1|2>",
+// "e <frame>"; other lines are the header or comments.
 bool replay_begin() {
     std::FILE *f = os::open(g_options.replay_path, "rb");
     if (!f) {
@@ -1043,6 +1167,12 @@ bool replay_begin() {
             r.checks[frame] = a0;
             r.end = std::max<std::uint64_t>(r.end, frame);
         } else if (std::sscanf(line, "e %llu", &frame) == 1) {
+            r.end = std::max<std::uint64_t>(r.end, frame);
+        } else if (std::sscanf(line, "swap %llu", &frame) == 1) {
+            r.discs[frame].push_back(0);
+            r.end = std::max<std::uint64_t>(r.end, frame);
+        } else if (std::sscanf(line, "insert %llu %u", &frame, &a0) == 2 && a0 >= 1 && a0 <= 2) {
+            r.discs[frame].push_back(a0);
             r.end = std::max<std::uint64_t>(r.end, frame);
         } else if (std::sscanf(line, "start state %199s frame %llu", name, &begin) == 2 || std::sscanf(line, "start power-on frame %llu", &begin) == 1) {
             r.began = begin;
@@ -1081,6 +1211,9 @@ void quick_request(QuickKey key) {
             quick::g_shot_done = false;
         }
         quick::g_shot_wanted = true;
+    } else if (key == QuickKey::disc) {
+        bit = quick::kSwap;
+        text = "Changing the disc...";
     }
     if (quick::g_requests.fetch_or(bit) == 0) quick::g_asked_at.store(quick::now_ms());
     quick::notice(0, text);
@@ -1111,6 +1244,7 @@ void quick_watchdog() {
     const unsigned dropped = quick::g_requests.exchange(0);
     if (dropped & quick::kReport) quick::report(true);
     if (dropped & (quick::kSave | quick::kLoad)) quick::notice(4, "The game does not answer; nothing was saved or loaded");
+    if (dropped & quick::kSwap) quick::notice(4, "The game does not answer; the disc was not changed");
 }
 
 std::string quick_newest_state() {

@@ -14,9 +14,10 @@ window, and the runtime picks the image in place by its check words.
                                      window as <base>_<crc>:<offset>, naming
                                      the image the dump holds (or the saved one
                                      that is the same code with other data)
-  windows.py trim <dir> [<entries file>]
+  windows.py trim <dir> [<entries file> [<elf>]]
                                      bring a folder of images down to the limits
-                                     below and tidy the entries file to match
+                                     below (expanded for the ELF's declarations)
+                                     and tidy the entries file to match
 
 The RAM dump is the one the runner writes with PS2_DUMP, so at a halt it holds
 exactly the image the game was running when it called the missing entry.
@@ -26,8 +27,12 @@ that shares its memory with changing data gets a new name, the CRC, every time:
 Tekken 5 wrote 374 MB in a few runs). The same rules as runtime/src/ee_live.cpp:
 an image that differs from a saved one at the same address in at most 1/16 of its
 words is the same code with other data and is not saved again; at most 8 images
-per address, 32 in all, 16 MiB together, the least recently used go first. Only
-names of the form <8 hex>_<8 hex>.bin are managed.
+per address, 32 in all, 16 MiB together, the least recently used go first. When
+an ELF is supplied, those limits expand to fit its declared overlay slots and
+their memory sizes. Each aligned base appears once, and captures stop at the
+first empty 16 KiB unit or the earliest slot/nested-base limit, not a fixed
+256 KiB cap. Only names of the form
+<8 hex>_<8 hex>.bin are managed.
 """
 import binascii
 import os
@@ -47,18 +52,38 @@ def load_phdrs(elf):
         yield struct.unpack_from('<8I', elf, phoff + i * phentsize)
 
 
-def windows(elf):
-    out = []
+def overlay_phdrs(elf):
     for v in load_phdrs(elf):
-        if v[0] != 1 or v[4] or not v[5] or not (v[6] & 1) or v[2] >= 0x02000000:  # no PT_LOAD, has contents, empty, not executable, or outside RAM
-            continue
+        if v[0] == 1 and not v[4] and v[5] and (v[6] & 1) and v[2] < 0x02000000:
+            yield v
+
+
+def slot_limit(v):
+    return min(0x02000000, (v[2] + v[5] + UNIT - 1) & ~(UNIT - 1))
+
+
+def windows(elf):
+    ends = {}
+    for v in overlay_phdrs(elf):
         base = v[2] & ~(UNIT - 1)
-        limit = min(0x02000000, (v[2] + v[5] + UNIT - 1) & ~(UNIT - 1))
-        while base < limit and base in [b for b, _ in out]:
-            base += UNIT
-        if base < limit:
-            out.append((base, UNIT))
+        ends[base] = max(ends.get(base, 0), slot_limit(v))
+    out = []
+    bases = sorted(ends)
+    for index, base in enumerate(bases):
+        next_base = bases[index + 1] if index + 1 < len(bases) else 0x02000000
+        limit = min(ends[base], next_base)
+        if limit > base:
+            out.append((base, limit - base))
     return out
+
+
+def window_limits(elf):
+    counts = {}
+    for v in overlay_phdrs(elf):
+        base = v[2] & ~(UNIT - 1)
+        counts[base] = counts.get(base, 0) + 1
+    return (max(PER_BASE, max(counts.values(), default=0)), max(TOTAL, sum(counts.values())),
+            max(TOTAL_BYTES, sum(cap for _, cap in windows(elf))))
 
 
 def extent(dump, base, cap=0x40000):
@@ -103,15 +128,16 @@ def similar_saved(images, base, blob):
     return None
 
 
-def trim(folder, entries=None, keep=None):
+def trim(folder, entries=None, keep=None, limits=None):
     """Remove the images past the limits (least recently used first, `keep` never); returns the number removed.
     Entry lines of a removed image move to the saved image that is the same code, or are dropped."""
+    per_base_limit, total_limit, byte_limit = limits or (PER_BASE, TOTAL, TOTAL_BYTES)
     images = saved_images(folder)
     images.sort(key=lambda o: (o[0] != keep, -o[3], o[0]))
     kept, per_base, total, size = [], {}, 0, 0
     removed = []
     for o in images:
-        if o[0] == keep or (per_base.get(o[1], 0) < PER_BASE and total < TOTAL and size + o[2] <= TOTAL_BYTES):
+        if o[0] == keep or (per_base.get(o[1], 0) < per_base_limit and total < total_limit and size + o[2] <= byte_limit):
             per_base[o[1]] = per_base.get(o[1], 0) + 1
             total += 1
             size += o[2]
@@ -128,6 +154,11 @@ def trim(folder, entries=None, keep=None):
         os.remove(o[4])
     if entries and os.path.isfile(entries):
         existing = {o[0] for o in kept}
+        if os.path.isdir(folder):
+            with os.scandir(folder) as subfolders:
+                for entry in subfolders:
+                    if entry.is_dir(follow_symlinks=False):
+                        existing.update(o[0] for o in saved_images(entry.path))
         seen, lines, changed = set(), [], False
         for line in open(entries).read().split('\n'):
             if line.lstrip().startswith('#'):
@@ -155,14 +186,16 @@ def trim(folder, entries=None, keep=None):
 
 def main() -> None:
     if len(sys.argv) < 2 or sys.argv[1] not in ('list', 'capture', 'trim') or \
-            len(sys.argv) not in ({'list': (3,), 'capture': (5, 6), 'trim': (3, 4)}[sys.argv[1]]):
+            len(sys.argv) not in ({'list': (3,), 'capture': (5, 6), 'trim': (3, 4, 5)}[sys.argv[1]]):
         sys.exit(__doc__)
     mode = sys.argv[1]
     sys.stdout.reconfigure(newline='\n')
     if mode == 'trim':
-        n = trim(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)
+        limits = window_limits(open(sys.argv[4], 'rb').read()) if len(sys.argv) > 4 else None
+        n = trim(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None, limits=limits)
         if n:
-            print('trimmed %d images from %s (limits: %d per address, %d in all, %d MiB)' % (n, sys.argv[2], PER_BASE, TOTAL, TOTAL_BYTES >> 20))
+            per_base, total, total_bytes = limits or (PER_BASE, TOTAL, TOTAL_BYTES)
+            print('trimmed %d images from %s (limits: %d per address, %d in all, %d MiB)' % (n, sys.argv[2], per_base, total, total_bytes >> 20))
         return
     elf = open(sys.argv[2], 'rb').read()
     wins = windows(elf)
@@ -171,11 +204,12 @@ def main() -> None:
             print('%08x %x' % (base, size))
         return
 
+    limits = window_limits(elf)
     dump = open(sys.argv[3], 'rb').read()
     outdir = sys.argv[4]
     misses = sys.argv[5] if len(sys.argv) > 5 else None
-    for base, _ in wins:
-        size = extent(dump, base)
+    for base, cap in wins:
+        size = extent(dump, base, cap)
         blob = dump[base:base + size]
         if not any(blob):
             continue
@@ -193,7 +227,7 @@ def main() -> None:
                 os.makedirs(outdir, exist_ok=True)
                 open(path, 'wb').write(blob)
                 print('captured %s, %d bytes' % (stem, size))
-                removed = trim(outdir, None, stem)
+                removed = trim(outdir, None, stem, limits)
                 if removed:
                     print('dropped %d images past the limits' % removed)
         if misses and os.path.exists(misses) and os.path.exists(path):

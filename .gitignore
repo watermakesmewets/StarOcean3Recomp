@@ -75,3 +75,6 @@ __pycache__/
 
 # Games packed into one file (scripts/extract_disc.py bundle).
 /dist/
+
+# baked at configure time from the builder's own Windows font (may not be redistributed)
+/host/quickmenu_font.inc

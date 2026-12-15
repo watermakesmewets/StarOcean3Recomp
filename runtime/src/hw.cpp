@@ -134,7 +134,8 @@ void reset() {
 void vblank_start() {
     intc_raise(2);
     gs::vblank(true);
-    schedule(kEventVblankEnd, now() + hblank_cycles() * 22u, [] { intc_raise(3); });
+    const std::uint64_t vb_lines = (crt_mode() == 0x50u || crt_mode() == 0x53u) ? 45u : 22u;
+    schedule(kEventVblankEnd, now() + hblank_cycles() * vb_lines, [] { intc_raise(3); });
 }
 
 std::uint32_t intc_pending() { return g_intc_stat & g_intc_mask; }
@@ -181,6 +182,15 @@ void gs_set_imr(std::uint64_t value) { gs::write_privileged(0x12001010u, value);
 std::uint32_t crt_mode() { return __atomic_load_n(&g_crt[1], __ATOMIC_RELAXED); }
 
 void gs_set_crt(std::uint32_t interlace, std::uint32_t mode, std::uint32_t field) {
+    // Re-anchor any running HBLANK-clocked EE timers before changing CRT mode so switching 480i <-> 480p keeps counts continuous.
+    std::uint32_t saved_hblank[4] = {};
+    bool active_hblank[4] = {};
+    for (int i = 0; i < 4; ++i) {
+        if ((g_timers[i].mode & 0x80u) && (g_timers[i].mode & 3u) == 3u) {
+            active_hblank[i] = true;
+            saved_hblank[i] = timer_count(i);
+        }
+    }
     g_crt[0] = interlace;
     __atomic_store_n(&g_crt[1], mode, __ATOMIC_RELAXED); // the window or render thread reads it (crt_mode)
     g_crt[2] = field;
@@ -190,7 +200,13 @@ void gs_set_crt(std::uint32_t interlace, std::uint32_t mode, std::uint32_t field
     // Games made with Sony's libgraph write SMODE2 themselves with the same value after the call (checked in Devil May Cry, Gran Turismo 4,
     // Resident Evil 4 and Silent Hill 2); Zone of the Enders does not, it relies on the call, and showed two buffers stacked without this.
     gs::write_privileged(0x12000020u, (interlace & 1u) | ((field & 1u) << 1));
-    if (!g_options.rate_forced) g_options.pal = mode == 3u;
+    if (!g_options.rate_forced) g_options.pal = (mode == 3u || mode == 0x53u);
+    for (int i = 0; i < 4; ++i) {
+        if (active_hblank[i]) {
+            timer_set_count(i, saved_hblank[i]);
+            timer_schedule(i);
+        }
+    }
 }
 
 void dmac_raise(unsigned channel) {

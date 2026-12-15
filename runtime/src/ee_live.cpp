@@ -24,6 +24,7 @@ void frame_tick() {}
 #include "ps2/system.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <atomic>
 #include <cctype>
 #include <condition_variable>
@@ -48,6 +49,10 @@ extern const char kLiveHdrCpu[], kLiveHdrFpu[], kLiveHdrVu[], kLiveHdrMemory[], 
 
 namespace lb = ::ps2::live;
 namespace fs = std::filesystem;
+
+namespace ps2 {
+void freeze_module_checks(bool on);  // dispatch.cpp (declared here, not in a header the translated libraries are stamped with)
+}
 
 namespace ps2::ee::live {
 
@@ -122,6 +127,7 @@ struct State {
     bool overlay_limit_said = false;      // the log line about the overlay limits was written
     std::set<std::string> whole;          // window images that were translated as a whole (marker files in the cache): later misses translate only what they reach
     std::set<std::uint32_t> flat_started; // bases of loaded-code runs (memory the program never mentions) that were translated as a whole in this run
+    std::set<std::string> flat_upgrading; // cached fast (-O0) loaded-code images whose background upgrade has been queued in this run
     std::unique_ptr<recomp::StaticProgram> program_analysis;   // built at the first translation, for the calls into a window (under prep_mutex)
     std::vector<std::uint32_t> main_entries;
     bool analysed = false;
@@ -236,7 +242,8 @@ std::vector<std::uint8_t> read_file(const fs::path &p) {
 //    used least recently (by the time of the file) go: the folder keeps what the latest plays needed.
 // 8 per address is enough for a game that loads one image per area into the same window (Silent Hill 2: a handful of areas a
 // session), 32 in all and 16 MiB hold several windows at 256 KiB each, and the build analyses every image once: 32 stay quick.
-// scripts/windows.py (capture and trim) uses the same numbers and the same rule for a folder that is too full from before.
+// scripts/windows.py uses these defaults without an ELF and expands them to fit the ELF's declared slots when one is supplied;
+// the runtime keeps the fixed bounds above for new live captures.
 // PS2_EE_LIVE_OVERLAYS=<total> lowers the total (a test of the limit).
 constexpr std::size_t kOverlaysPerBase = 8, kOverlaysTotal = 32;
 constexpr std::uint64_t kOverlayBytes = 16u << 20;
@@ -718,6 +725,7 @@ auto while_pumping(Work &&work) -> decltype(work()) {
     using Result = decltype(work());
     std::optional<Result> result;
     std::atomic<bool> finished{false};
+    ps2::set_live_compile_status("Compiling new game code (first time only)...");
     std::thread helper([&] {
         result.emplace(work());
         finished.store(true);
@@ -727,6 +735,7 @@ auto while_pumping(Work &&work) -> decltype(work()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     helper.join();
+    ps2::set_live_compile_status(nullptr);
     return std::move(*result);
 }
 
@@ -921,12 +930,15 @@ void watch_windows() {
 
 }  // namespace
 
+void upgrade_fast_loaded();
+
 void frame_tick() {
     if (!g || !g->ready || !g->background) return;
     if (g->done_count.load()) take_finished();
     if (++g->tick < kWatchEvery) return;
     g->tick = 0;
     watch_windows();
+    upgrade_fast_loaded();
 }
 
 void start(const std::string &program, const std::string &cache, const std::string &game_dir) {
@@ -959,7 +971,7 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
     g->quick_flags = lb::compile_flags(quick == "off" ? opt : quick);
     g->two_step = quick != "off" && g->quick_flags != g->flags;
     g->keep_work = !ps2::os::env("PS2_EE_LIVE_KEEP").empty();
-    g->jobs = std::clamp<std::size_t>(std::thread::hardware_concurrency() * 3 / 4, 2, 9);   // a build in the background: most of the machine, below normal priority
+    g->jobs = std::clamp<std::size_t>(std::thread::hardware_concurrency() / 2, 2, 6);   // a build in the background: leave >half the cores free for locked 60 FPS gameplay
     g->jobs_now = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 2, 16);   // the game is paused while this runs: all of it
     if (const std::string v = ps2::os::env("PS2_EE_LIVE_JOBS"); !v.empty()) g->jobs = g->jobs_now = std::clamp<std::size_t>(std::strtoul(v.c_str(), nullptr, 10), 1, 16);
 
@@ -996,7 +1008,12 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
                 if (prefix == mine) libraries.push_back(e.path());
                 else fs::remove(e.path(), error);
             } else if (e.is_directory() && ps2::os::utf8(e.path().filename()).rfind("work-", 0) == 0) {
-                fs::remove_all(e.path(), error);  // a build the last run did not finish
+                // a build the last run did not finish, but only an old one: another runner on the same game folder may be compiling
+                // in it right now (test tours run several at once; four on ThreeSpark deleted each other's sources, the compiler
+                // stopped with code 1 and the game halted on "missing code"). A build that is still going touches its folder often.
+                const auto age = fs::file_time_type::clock::now() - fs::last_write_time(e.path(), error);
+                if (!error && age > std::chrono::minutes(30)) fs::remove_all(e.path(), error);
+                error.clear();
             }
         }
         std::sort(libraries.begin(), libraries.end());
@@ -1082,26 +1099,90 @@ std::vector<std::uint32_t> pointers_into(std::uint32_t base, std::uint32_t size)
     return found;
 }
 
+// The island of code around pc in a loaded program's image: the run of 16 KiB units that hold code, by their returns (compiled code has
+// a `jr ra` every few hundred words; tables, text and pictures hardly ever hold that word, and a stray one or two do not make a unit
+// code). Up to two units without returns inside the run are bridged (jump tables and constants between functions). Outside the
+// island nothing is taken for a function: the data of such a program changes while it runs, and code "found" in it took the whole
+// library out of place each time it did.
+void code_island(const std::vector<std::uint8_t> &image, std::uint32_t base, std::uint32_t pc, std::uint32_t &begin, std::uint32_t &end) {
+    constexpr std::uint32_t kUnit = recomp::kWindowUnit, kReturns = 8, kBridge = 2;
+    const std::uint32_t units = static_cast<std::uint32_t>(image.size() / kUnit);
+    begin = base;
+    end = base + static_cast<std::uint32_t>(image.size());
+    if (!units || pc - base >= units * kUnit) return;
+    const auto is_code = [&](std::uint32_t u) {
+        std::uint32_t returns = 0;
+        for (std::uint32_t i = 0; i < kUnit; i += 4) {
+            std::uint32_t w;
+            std::memcpy(&w, image.data() + u * kUnit + i, 4);
+            if (w == 0x03E00008u && ++returns >= kReturns) return true;
+        }
+        return false;
+    };
+    const std::uint32_t at = (pc - base) / kUnit;
+    std::uint32_t first = at, last = at;
+    for (std::uint32_t u = at, gap = 0; u-- > 0;) {
+        if (is_code(u)) { first = u; gap = 0; }
+        else if (++gap > kBridge) break;
+    }
+    for (std::uint32_t u = at + 1, gap = 0; u < units; ++u) {
+        if (is_code(u)) { last = u; gap = 0; }
+        else if (++gap > kBridge) break;
+    }
+    begin = base + first * kUnit;
+    end = base + (last + 1) * kUnit;
+}
+
+// Cached quick (-O0) loaded-code libraries (not fixed ELF windows, e.g. SO3's 3.2 MiB battle engine) would stay at -O0 forever
+// if the previous run closed before their upgrade finished. Because loaded-code images contain mutable data, whole-image hashing fails
+// once the game runs; instead we ask dispatch.cpp which rank-0 modules are actively verified in RAM via their code check words.
+void upgrade_fast_loaded() {
+    if (!g || !g->two_step || !g->background || g->fast.empty() || g->bg_failures >= 2 || g->active.size() >= kMaxActive) return;
+    // only the modules that could be upgraded are looked at (their names first), and only the first one's first entry is found
+    ps2::ActiveQuickModule found;
+    const auto want = [](const char *name, std::uint32_t base, std::uint32_t size) {
+        return g->fast.count(name) && !g->flat_upgrading.count(name) && base < kRamSize && size <= kRamSize - base &&
+               std::find(g->windows.begin(), g->windows.end(), base) == g->windows.end();
+    };
+    if (ps2::first_active_quick_module(want, found)) {
+        ps2::ActiveQuickModule &q = found;
+        g->flat_upgrading.insert(q.name);
+        std::vector<std::uint8_t> image(g_ram + q.base, g_ram + q.base + q.size);
+        // Include all non-zero code pointers into [q.base, q.base+q.size) — do NOT filter out ps2::has_code() since the rank-0 -O0 DLL already registered them.
+        std::vector<std::uint32_t> cands;
+        for (std::uint32_t at = 0; at + 4 <= kRamSize; at += 4) {
+            std::uint32_t word;
+            std::memcpy(&word, g_ram + at, 4);
+            if (word - q.base < q.size && !(word & 3u)) cands.push_back(word);
+        }
+        std::sort(cands.begin(), cands.end());
+        cands.erase(std::unique(cands.begin(), cands.end()), cands.end());
+        cands.erase(std::remove_if(cands.begin(), cands.end(), [](std::uint32_t target) {
+            std::uint32_t word;
+            std::memcpy(&word, g_ram + target, 4);
+            return word == 0;
+        }), cands.end());
+        std::vector<std::uint32_t> seed_entries;
+        if (!q.entries.empty()) seed_entries.push_back(q.entries.front());
+        say("active quick (-O0) code 0x%08X (image %s, %u KiB, %zu pointers): upgrading to optimized build in background",
+            q.base, q.name.c_str(), q.size / 1024, cands.size());
+        queue_upgrade(q.base, q.name, std::move(image), /*sparse=*/true, std::move(cands), std::move(seed_entries), {});
+    }
+}
+
 // Keeps of the pointers the ones that can be the start of a function: the instruction before it is the delay slot of a `jr ra` (zero
 // padding between skipped), the way the code of a program is packed, or the `jr ra` itself when its delay slot is a nop. A pointer into the
 // middle of a function (a jump table, a return address, a number that looks like an address) is no entry: for the program's own code the
 // build has found its functions already (it looks at every word of the file), and what such a pointer would add is a copy of a function
 // body from the middle on, with everything that body calls.
 std::vector<std::uint32_t> function_starts(std::vector<std::uint32_t> pointers) {
-    constexpr std::uint32_t kJrRa = 0x03E00008u;
     const auto word = [](std::uint32_t at) {
         std::uint32_t w;
         std::memcpy(&w, g_ram + at, 4);
         return w;
     };
     pointers.erase(std::remove_if(pointers.begin(), pointers.end(), [&](std::uint32_t target) {
-        std::uint32_t at = target;
-        for (int pad = 0; pad < 9; ++pad) {
-            if (at < 8) return true;
-            at -= 4;
-            if (word(at)) return word(at) != kJrRa && word(at - 4) != kJrRa;
-        }
-        return true;
+        return !recomp::function_start_after_return(word, target);
     }), pointers.end());
     return pointers;
 }
@@ -1271,7 +1352,11 @@ bool translate_missing(std::uint32_t pc) {
     // A window image that was translated as a whole before (by this run or an earlier one) only lacks the entry point that was missed:
     // translating all of it again for that costs seconds. One that was not (the build has a module of the same code, made from the
     // entry points it knew) is looked through completely this time.
-    const bool whole_done = g->whole.count(name) != 0 || (flat && g->flat_started.count(base) != 0);
+    // A loaded program is translated island by island (code_island); PS2_EE_LIVE_ISLANDS=0 takes the whole run as text, as before.
+    static const bool islands = ps2::os::env("PS2_EE_LIVE_ISLANDS") != "0";
+    std::uint32_t island_begin = base, island_end = base + size;
+    if (flat && islands) code_island(image, base, pc, island_begin, island_end);
+    const bool whole_done = g->whole.count(name) != 0 || (flat && g->flat_started.count(island_begin) != 0);
     if (g->verbose) say("miss 0x%08X: %s", pc, ps2::module_report(pc).c_str());
     if (region) say("no translated code at 0x%08X (the program's own code, not reached by the build): translating it now, the game waits", pc);
     else say("no translated code at 0x%08X (%s 0x%08X, image %s, %u KiB): translating it now, the game waits", pc, flat ? "loaded code at" : "window", base, name.c_str(), size / 1024);
@@ -1283,12 +1368,24 @@ bool translate_missing(std::uint32_t pc) {
     static const bool force_focus = !ps2::os::env("PS2_EE_LIVE_FOCUS").empty();   // debugging: every miss translates only what it reaches
     request.focused = region || whole_done || force_focus;
     request.sparse_checks = flat;
+    if (flat && islands && (island_begin != base || island_end != base + size)) {
+        request.text_begin = island_begin;
+        request.text_end = island_end;
+        if (g->verbose) say("the code island around 0x%08X is 0x%08X to 0x%08X (%u KiB of the image's %u KiB)", pc, island_begin, island_end, (island_end - island_begin) / 1024, size / 1024);
+    }
+    // has_code() is asked for every call target and every pointer below: the modules' check words are compared once for all of them.
+    struct Frozen {
+        Frozen() { ps2::freeze_module_checks(true); }
+        ~Frozen() { ps2::freeze_module_checks(false); }
+    };
+    std::optional<Frozen> frozen(std::in_place);
     if (region) limit_to_new_code(request);
     const auto pointers_began = Clock::now();
     request.candidates = pointers_into(base, size);
     if (g->verbose && region) say("%zu pointers into the program's code, %zu of them follow a return", request.candidates.size(), function_starts(request.candidates).size());
     if (region) request.candidates = function_starts(std::move(request.candidates));
     const double pointers_s = lb::seconds_since(pointers_began);
+    frozen.reset();
     // The first translation of a whole window is the long one: it is compiled with little optimisation (the game waits for it), and the
     // same code is made again with the normal flags in the background afterwards. Single functions (the focused ones) are small: normal flags.
     const bool quick = !request.focused && g->two_step;
@@ -1331,7 +1428,7 @@ bool translate_missing(std::uint32_t pc) {
         built.generated.accepted.size(), static_calls ? " (calls of the program included)" : "", known_entries ? " (entries.txt included)" : "", request.candidates.size(), built.generated.code, built.files);
     if (g->verbose) say("looking for pointers in memory took %.3f s", pointers_s);
     if (!region) translate_program_calls(image, base);
-    if (flat) g->flat_started.insert(base);
+    if (flat) g->flat_started.insert(island_begin);
     if (!request.focused) {
         g->whole.insert(name);
         if (quick) g->fast.insert(name);

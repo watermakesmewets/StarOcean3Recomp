@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <string>
 #include <span>
+#include <functional>
+#include <vector>
 
 namespace ps2::ee::live {
 
@@ -39,7 +41,9 @@ void frame_tick();
 
 namespace ps2 {
 
-// Is there a translated module in place for the code that sits in the window at `base` over its first `size` bytes? A question only
+// Is there a translated module in place for the code that sits in the window at `base` over its first `size` bytes? Either the module
+// holds that range (no alignment asked of it), or — the reverse containment — a window of 16 KiB-aligned base and a 16 KiB-multiple
+// size holds the whole fixed-base module with less than 16 KiB of lead before it and less than 16 KiB of trail after it. A question only
 // (runtime/src/dispatch.cpp): nothing is added or dropped and the spot-check cursor stays where it is, so asking does not change what
 // the game does.
 bool window_covered(std::uint32_t base, std::uint32_t size);
@@ -53,7 +57,7 @@ struct ModuleInfo;
 // add_modules (generated.hpp) with a rank: of two modules of the same content that are both in place and both have the function, the
 // one of the higher rank runs. A quick library (rank 0) is followed by one made with the normal flags (rank 1) for the same window.
 //
-// `soft` (one entry per module, or null): the groups of check words a live library keeps for the entries that only a guess made
+// `soft` (one entry per module, or null): the groups of check words a translated module keeps for the entries that only a guess made
 // (recomp::HeadChecks): {entry offset, n, n * {offset, word}}. They do not decide whether the module is in place; the words of an entry
 // are compared when that entry is entered, and an entry whose words differ is not served (the game misses it and a new library has it).
 struct SoftChecks {
@@ -64,5 +68,18 @@ void add_modules_ranked(const ModuleInfo *modules, std::uint32_t count, int rank
 
 // The rank of the module that serves pc as an entry (the one dispatch() would run), or -1 when none does. For tests and the log.
 int serving_rank(std::uint32_t pc);
+
+// Active rank-0 (quick -O0) fixed-base modules currently resident in RAM that have no rank>=1 upgrade loaded yet.
+struct ActiveQuickModule {
+    std::string name;
+    std::uint32_t base = 0;
+    std::uint32_t size = 0;
+    std::vector<std::uint32_t> entries;
+};
+std::vector<ActiveQuickModule> active_quick_modules();
+// The first module active_quick_modules() would list that `want` accepts (asked before anything costly), with only its first entry (the one the ee-live
+// upgrade seeds from). active_quick_modules() checks every entry word of every quick module; asked every 8 frames on the emulation
+// thread for one name, that was about 0.6 ms a frame (ThreeSpark profile, Arias). false: none.
+bool first_active_quick_module(const std::function<bool(const char *name, std::uint32_t base, std::uint32_t size)> &want, ActiveQuickModule &out);
 
 }  // namespace ps2

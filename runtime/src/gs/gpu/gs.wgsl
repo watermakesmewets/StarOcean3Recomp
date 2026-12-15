@@ -541,13 +541,29 @@ fn display(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let psm = prm(2u);
-    var sy = gid.y;
+    var c: u32;
     if (prm(7u) != 0u) {
-        sy = gid.y / 2u;
-    }
-    var c = read_sample(psm, prm(0u), prm(1u), prm(3u) + gid.x / SCALE, prm(4u) + sy / SCALE, (sy % SCALE) * SCALE + gid.x % SCALE);
-    if (psm == PSMCT16 || psm == PSMCT16S) {
-        c = ((c & 0x1Fu) << 3u) | ((c & 0x3E0u) << 6u) | ((c & 0x7C00u) << 9u);
+        let max_sy = max((h + 1u) / 2u, 1u) - 1u;
+        let sy0 = gid.y / 2u;
+        var c0 = read_sample(psm, prm(0u), prm(1u), prm(3u) + gid.x / SCALE, prm(4u) + sy0 / SCALE, (sy0 % SCALE) * SCALE + gid.x % SCALE);
+        if (psm == PSMCT16 || psm == PSMCT16S) {
+            c0 = ((c0 & 0x1Fu) << 3u) | ((c0 & 0x3E0u) << 6u) | ((c0 & 0x7C00u) << 9u);
+        }
+        if ((gid.y & 1u) != 0u && sy0 < max_sy) {
+            let sy1 = sy0 + 1u;
+            var c1 = read_sample(psm, prm(0u), prm(1u), prm(3u) + gid.x / SCALE, prm(4u) + sy1 / SCALE, (sy1 % SCALE) * SCALE + gid.x % SCALE);
+            if (psm == PSMCT16 || psm == PSMCT16S) {
+                c1 = ((c1 & 0x1Fu) << 3u) | ((c1 & 0x3E0u) << 6u) | ((c1 & 0x7C00u) << 9u);
+            }
+            c = (c0 & c1) + (((c0 ^ c1) & 0xFEFEFEFEu) >> 1u);
+        } else {
+            c = c0;
+        }
+    } else {
+        c = read_sample(psm, prm(0u), prm(1u), prm(3u) + gid.x / SCALE, prm(4u) + gid.y / SCALE, (gid.y % SCALE) * SCALE + gid.x % SCALE);
+        if (psm == PSMCT16 || psm == PSMCT16S) {
+            c = ((c & 0x1Fu) << 3u) | ((c & 0x3E0u) << 6u) | ((c & 0x7C00u) << 9u);
+        }
     }
     c = c | 0xFF000000u;
     // The second read circuit (prm 9..18): its rectangle goes over the picture of the main one (PMODE ALP is 0xFF, all of it shows).
@@ -787,10 +803,9 @@ fn bilinear_sub(s: Setup, u: f32, v: f32) -> vec4<f32> {
     return lerp4(top, bottom, fy);
 }
 
-// The console's bilinear filter spreads over one console texel each way (a tent of half-width 1); on the inner grid that tent is
-// exactly the sum of inner-grid bilinear reads at offsets m = -(SCALE-1)..SCALE-1 inner texels, weighted (SCALE - |m|) per axis
-// (the tent is linear between multiples of 1/SCALE). So the copy keeps the inner resolution and the blur the game asked for: a
-// narrower blur showed the previous frame's fine stripes crisp next to the current ones (flickering lines on striped lights).
+// The console's bilinear filter spreads over one console texel each way (a tent); on the inner grid a C1-continuous 4x4 tent
+// covering one full console texel (weights (1-f, 2-f, 1+f, f) per axis, sum = 4) keeps the inner resolution and smooths fine
+// stripes with zero aliasing, using 16 unique fetches instead of 196 and hoisting 2x2 console-texel address/snapshot lookups.
 fn sample_scaled(s: Setup, uin: f32, vin: f32) -> u32 {
     let nf = f32(SCALE);
     if (!has(s, F_BILINEAR)) {
@@ -798,15 +813,74 @@ fn sample_scaled(s: Setup, uin: f32, vin: f32) -> u32 {
     }
     let u = uin * nf - 0.5;
     let v = vin * nf - 0.5;
-    let n = i32(SCALE);
+    let x0 = i32(floor(u));
+    let y0 = i32(floor(v));
+    let fx = u - f32(x0);
+    let fy = v - f32(y0);
+    var wx = array<f32, 4>(1.0 - fx, 2.0 - fx, 1.0 + fx, fx);
+    var wy = array<f32, 4>(1.0 - fy, 2.0 - fy, 1.0 + fy, fy);
     var acc = vec4<f32>(0.0);
-    for (var my = 1 - n; my < n; my = my + 1) {
-        for (var mx = 1 - n; mx < n; mx = mx + 1) {
-            let w = f32((n - abs(mx)) * (n - abs(my)));
-            acc = acc + w * bilinear_sub(s, u + f32(mx), v + f32(my));
+    if (SCALE == 4u && s.dec == 0xFFFFFFFFu && s.tpsm <= 1u) {
+        let xs0 = x0 - 1;
+        let ys0 = y0 - 1;
+        let tx0 = select(xs0 / 4, (xs0 - 3) / 4, xs0 < 0);
+        let ty0 = select(ys0 / 4, (ys0 - 3) / 4, ys0 < 0);
+        let sx0 = u32(xs0 - tx0 * 4);
+        let sy0 = u32(ys0 - ty0 * 4);
+        let txa = texel_x(s, tx0);
+        let txb = texel_x(s, tx0 + 1);
+        let tya = texel_y(s, ty0);
+        let tyb = texel_y(s, ty0 + 1);
+        var px_arr = array<u32, 2>((txa >> 6u) * 8192u + s.tf.base, (txb >> 6u) * 8192u + s.tf.base);
+        var py_arr = array<u32, 2>((tya >> 5u) * s.tf.per_row * 8192u, (tyb >> 5u) * s.tf.per_row * 8192u);
+        var nx_arr = array<u32, 2>(spread_x(txa), spread_x(txb));
+        var ny_arr = array<u32, 2>(spread_y(tya), spread_y(tyb));
+        let split_x = 4u - sx0;
+        let split_y = 4u - sy0;
+        for (var qy = 0u; qy < 2u; qy = qy + 1u) {
+            let iy_lo = select(0u, split_y, qy == 1u);
+            let iy_hi = select(split_y, 4u, qy == 1u);
+            if (iy_lo >= iy_hi) {
+                continue;
+            }
+            let py = py_arr[qy];
+            let ny = ny_arr[qy];
+            for (var qx = 0u; qx < 2u; qx = qx + 1u) {
+                let ix_lo = select(0u, split_x, qx == 1u);
+                let ix_hi = select(split_x, 4u, qx == 1u);
+                if (ix_lo >= ix_hi) {
+                    continue;
+                }
+                let word = ((px_arr[qx] + py + ((nx_arr[qx] | ny) << 2u)) & 0x3FFFFFu) >> 2u;
+                let snap = in_snapshot(word);
+                let base = select(word, word - snapshot_lo, snap) * 16u;
+                for (var iy = iy_lo; iy < iy_hi; iy = iy + 1u) {
+                    let sy = (sy0 + iy) & 3u;
+                    let wyv = wy[iy];
+                    for (var ix = ix_lo; ix < ix_hi; ix = ix + 1u) {
+                        let sx = (sx0 + ix) & 3u;
+                        let k = sy * 4u + sx;
+                        var raw = 0u;
+                        if (snap) {
+                            raw = scratch[base + k];
+                        } else {
+                            raw = atomicLoad(&vram[base + k]);
+                        }
+                        acc = acc + (wx[ix] * wyv) * unpack4(convert(s, raw & s.tf.mask));
+                    }
+                }
+            }
+        }
+    } else {
+        for (var iy = 0u; iy < 4u; iy = iy + 1u) {
+            let ys = y0 - 1 + i32(iy);
+            let wyv = wy[iy];
+            for (var ix = 0u; ix < 4u; ix = ix + 1u) {
+                acc = acc + (wx[ix] * wyv) * unpack4(fetch_sub(s, x0 - 1 + i32(ix), ys));
+            }
         }
     }
-    let o = vec4<u32>(clamp(acc / f32(n * n * n * n) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
+    let o = vec4<u32>(clamp(acc * 0.0625 + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
     return o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u);
 }
 
@@ -893,8 +967,13 @@ fn tap32(s: Setup, page: u32, n: u32, k: u32) -> u32 {
 // colour is the texel's own and the edges stay smooth. A sprite that copies an upscaled picture one to one gets closer to the
 // picture's own samples too (plain bilinear blends each with the same sample of the neighbouring pixel).
 override SHARP: u32 = 0u;
+// PS2_ANISO: maximum bilinear taps along an elongated triangle's texture footprint; 0/1 keeps the console's single sample.
+override ANISO: u32 = 0u;
 var<private> sharp_sprite: bool = false;
 var<private> upscaled_source: bool = false;
+var<private> self_pixel: bool = false;
+var<private> aniso_dx = vec2<f32>(0.0);
+var<private> aniso_dy = vec2<f32>(0.0);
 
 fn sharpen(f: f32) -> f32 {
     return clamp((f - 0.5) * f32(SCALE) * 0.5 * f32(SHARP) + 0.5, 0.0, 1.0);
@@ -919,7 +998,61 @@ fn sample_upscaled(s: Setup, uin: f32, vin: f32) -> u32 {
     return blend4(tap_upscaled(s, x0, y0), tap_upscaled(s, x0 + 1, y0), tap_upscaled(s, x0, y0 + 1), tap_upscaled(s, x0 + 1, y0 + 1), u - f32(x0), v - f32(y0));
 }
 
-fn sample(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
+fn sample_bilinear(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
+    let u = uin - 0.5;
+    let v = vin - 0.5;
+    let x0 = i32(floor(u));
+    let y0 = i32(floor(v));
+    var fx = u - f32(x0);
+    var fy = v - f32(y0);
+    if (sharp_sprite) {
+        fx = sharpen(fx);
+        fy = sharpen(fy);
+    }
+    let xa = texel_x(s, x0);
+    let xb = texel_x(s, x0 + 1);
+    let ya = texel_y(s, y0);
+    let yb = texel_y(s, y0 + 1);
+    if (s.dec == 0xFFFFFFFFu && s.tpsm <= 1u) {
+        // 32-bit colour: the page position and the position inside the page are separate sums of the x and the y part
+        let pxa = (xa >> 6u) * 8192u + s.tf.base;
+        let pxb = (xb >> 6u) * 8192u + s.tf.base;
+        let pya = (ya >> 5u) * s.tf.per_row * 8192u;
+        let pyb = (yb >> 5u) * s.tf.per_row * 8192u;
+        let nxa = spread_x(xa);
+        let nxb = spread_x(xb);
+        let nya = spread_y(ya);
+        let nyb = spread_y(yb);
+        return blend4(tap32(s, pxa + pya, nxa | nya, k), tap32(s, pxb + pya, nxb | nya, k), tap32(s, pxa + pyb, nxa | nyb, k), tap32(s, pxb + pyb, nxb | nyb, k), fx, fy);
+    }
+    return blend4(fetch_at(s, xa, ya, k), fetch_at(s, xb, ya, k), fetch_at(s, xa, yb, k), fetch_at(s, xb, yb, k), fx, fy);
+}
+
+fn sample_aniso(s: Setup, uin: f32, vin: f32, k: u32, level: u32) -> u32 {
+    let footprint_scale = 1.0 / f32(1u << level);
+    let dx = aniso_dx * footprint_scale;
+    let dy = aniso_dy * footprint_scale;
+    let lx = length(dx);
+    let ly = length(dy);
+    let major = select(dx, dy, ly > lx);
+    let longest = max(lx, ly);
+    let shortest = min(lx, ly);
+    let ratio = longest / max(shortest, 0.000001);
+    var count = 1u;
+    if (longest > 1.0 && ratio > 1.0) {
+        count = min(ANISO, u32(clamp(ceil(ratio), 1.0, 16.0)));
+    }
+    var acc = vec4<f32>(0.0);
+    for (var i = 0u; i < count; i = i + 1u) {
+        let offset = (f32(i) + 0.5) / f32(count) - 0.5;
+        let tap = major * offset;
+        acc = acc + unpack4(sample_bilinear(s, uin + tap.x, vin + tap.y, k));
+    }
+    let o = vec4<u32>(clamp(acc / f32(count) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
+    return o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u);
+}
+
+fn sample(s: Setup, uin: f32, vin: f32, k: u32, level: u32) -> u32 {
     if (rt_copy) {
         return sample_scaled(s, uin, vin);
     }
@@ -949,33 +1082,10 @@ fn sample(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
     if (SCALE > 1u && upscaled_source) {
         return sample_upscaled(s, uin, vin);
     }
-    let u = uin - 0.5;
-    let v = vin - 0.5;
-    let x0 = i32(floor(u));
-    let y0 = i32(floor(v));
-    var fx = u - f32(x0);
-    var fy = v - f32(y0);
-    if (sharp_sprite) {
-        fx = sharpen(fx);
-        fy = sharpen(fy);
+    if (ANISO > 1u && !sharp_sprite) {
+        return sample_aniso(s, uin, vin, k, level);
     }
-    let xa = texel_x(s, x0);
-    let xb = texel_x(s, x0 + 1);
-    let ya = texel_y(s, y0);
-    let yb = texel_y(s, y0 + 1);
-    if (s.dec == 0xFFFFFFFFu && s.tpsm <= 1u) {
-        // 32-bit colour: the page position and the position inside the page are separate sums of the x and the y part
-        let pxa = (xa >> 6u) * 8192u + s.tf.base;
-        let pxb = (xb >> 6u) * 8192u + s.tf.base;
-        let pya = (ya >> 5u) * s.tf.per_row * 8192u;
-        let pyb = (yb >> 5u) * s.tf.per_row * 8192u;
-        let nxa = spread_x(xa);
-        let nxb = spread_x(xb);
-        let nya = spread_y(ya);
-        let nyb = spread_y(yb);
-        return blend4(tap32(s, pxa + pya, nxa | nya, k), tap32(s, pxb + pya, nxb | nya, k), tap32(s, pxa + pyb, nxa | nyb, k), tap32(s, pxb + pyb, nxb | nyb, k), fx, fy);
-    }
-    return blend4(fetch_at(s, xa, ya, k), fetch_at(s, xb, ya, k), fetch_at(s, xa, yb, k), fetch_at(s, xb, yb, k), fx, fy);
+    return sample_bilinear(s, uin, vin, k);
 }
 
 // Mip level n of the texture as a setup of its own (raster.cpp, level_setup): its base pointer and buffer width from the table, its size
@@ -1198,57 +1308,61 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
     var b = i32(at.b);
     var a = i32(at.a);
     if (has(s, F_TME)) {
-        var u: f32;
-        var v: f32;
-        var q = 1.0;
-        var nu = 0.0;
-        var nv = 0.0;
-        if (has(s, F_FST)) {
-            u = at.s / 16.0;
-            v = at.t / 16.0;
-        } else {
-            q = at.q;
-            if (q == 0.0) {
-                q = 1.0;
-            }
-            nu = at.s / q;
-            nv = at.t / q;
-            u = nu * f32(1u << s.tw);
-            v = nv * f32(1u << s.th);
-        }
-        // One level (two when *_MIPMAP_LINEAR blends): without mipmap words that is level 0 with the setup as it is, as before.
-        var base = s;
-        var p = Pick(0u, 0.0, 0u);
-        if (HAS_MIP && s.mip != 0u) {
-            p = mip_pick(s, q);
-            if (p.linear != 0u) {
-                base.flags = base.flags | F_BILINEAR;
-            } else {
-                base.flags = base.flags & ~F_BILINEAR;
-            }
-        }
-        let levels = select(1u, 2u, p.frac > 0.0);
         var t = 0u;
-        for (var i = 0u; i < levels; i = i + 1u) {
-            let n = p.level + i;
-            var l = base;
-            var lu = u;
-            var lv = v;
-            if (n != 0u) {
-                l = level_setup(base, n);
-                if (has(s, F_FST)) {
-                    lu = u / f32(1u << n);
-                    lv = v / f32(1u << n);
+        if (self_pixel) {
+            t = fetch_at(s, ux, uy, k);
+        } else {
+            var u: f32;
+            var v: f32;
+            var q = 1.0;
+            var nu = 0.0;
+            var nv = 0.0;
+            if (has(s, F_FST)) {
+                u = at.s / 16.0;
+                v = at.t / 16.0;
+            } else {
+                q = at.q;
+                if (q == 0.0) {
+                    q = 1.0;
+                }
+                nu = at.s / q;
+                nv = at.t / q;
+                u = nu * f32(1u << s.tw);
+                v = nv * f32(1u << s.th);
+            }
+            // One level (two when *_MIPMAP_LINEAR blends): without mipmap words that is level 0 with the setup as it is, as before.
+            var base = s;
+            var p = Pick(0u, 0.0, 0u);
+            if (HAS_MIP && s.mip != 0u) {
+                p = mip_pick(s, q);
+                if (p.linear != 0u) {
+                    base.flags = base.flags | F_BILINEAR;
                 } else {
-                    lu = nu * f32(1u << l.tw);
-                    lv = nv * f32(1u << l.th);
+                    base.flags = base.flags & ~F_BILINEAR;
                 }
             }
-            let c = sample(l, lu, lv, k);
-            if (i == 0u) {
-                t = c;
-            } else {
-                t = blend_levels(t, c, p.frac);
+            let levels = select(1u, 2u, p.frac > 0.0);
+            for (var i = 0u; i < levels; i = i + 1u) {
+                let n = p.level + i;
+                var l = base;
+                var lu = u;
+                var lv = v;
+                if (n != 0u) {
+                    l = level_setup(base, n);
+                    if (has(s, F_FST)) {
+                        lu = u / f32(1u << n);
+                        lv = v / f32(1u << n);
+                    } else {
+                        lu = nu * f32(1u << l.tw);
+                        lv = nv * f32(1u << l.th);
+                    }
+                }
+                let c = sample(l, lu, lv, k, n);
+                if (i == 0u) {
+                    t = c;
+                } else {
+                    t = blend_levels(t, c, p.frac);
+                }
             }
         }
         let tr = i32(t & 0xFFu);
@@ -1450,9 +1564,13 @@ fn edge_in(w: f32, inclusive: u32) -> bool {
 
 fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
     rt_copy = false;
-    // word 1: the kind of shape in the low byte, bit 8 when the texture is an upscaled picture the GS drew (gpu.cpp, kUpscaledSource)
+    aniso_dx = vec2<f32>(0.0);
+    aniso_dy = vec2<f32>(0.0);
+    // word 1: the kind of shape in the low byte, bit 8 when the texture is an upscaled picture the GS drew (gpu.cpp, kUpscaledSource),
+    // bit 9 when a point-sampled shape reads strictly its own pixel word (kSelfPixel: keeps 4x subpixels reading their own stencil/alpha)
     let kind = data[p + 1u] & 0xFFu;
     upscaled_source = (data[p + 1u] & 0x100u) != 0u;
+    self_pixel = (data[p + 1u] & 0x200u) != 0u;
     var at: Attr;
     sharp_sprite = false;
     switch kind {
@@ -1532,6 +1650,29 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             var t = weighted4(t0, t1, t2, w0, w1, w2);
             t.w = bary1(t0.w, t1.w, t2.w, w1, w2);
             at = Attr(c.x, c.y, c.z, c.w, t.x, t.y, t.z, t.w, z_at(p, sum2(fat(p + 25u), fat(p + 26u), w1, w2)));
+            if (ANISO > 1u && has(s, F_TME)) {
+                // The barycentric weights are affine in screen space. Their derivatives give STQ's Jacobian; dividing S/Q
+                // by Q converts it to texels. SCALE makes these derivatives per inner-resolution sample, not per console pixel.
+                let dw0 = vec2<f32>(y1 - y2, x2 - x1) * inv;
+                let dw1 = vec2<f32>(y2 - y0, x0 - x2) * inv;
+                let ds = (t0.x - t2.x) * dw0 + (t1.x - t2.x) * dw1;
+                let dt = (t0.y - t2.y) * dw0 + (t1.y - t2.y) * dw1;
+                if (has(s, F_FST)) {
+                    aniso_dx = vec2<f32>(ds.x, dt.x) / 16.0;
+                    aniso_dy = vec2<f32>(ds.y, dt.y) / 16.0;
+                } else {
+                    let dq = (t0.z - t2.z) * dw0 + (t1.z - t2.z) * dw1;
+                    var q = t.z;
+                    if (q == 0.0) { q = 1.0; }
+                    let nu = t.x / q;
+                    let nv = t.y / q;
+                    let texture_size = vec2<f32>(f32(1u << s.tw), f32(1u << s.th));
+                    aniso_dx = vec2<f32>(ds.x - nu * dq.x, dt.x - nv * dq.x) * texture_size / q;
+                    aniso_dy = vec2<f32>(ds.y - nu * dq.y, dt.y - nv * dq.y) * texture_size / q;
+                }
+                aniso_dx = aniso_dx / f32(SCALE);
+                aniso_dy = aniso_dy / f32(SCALE);
+            }
         }
         case 1u {
             let x0 = fat(p + 4u);

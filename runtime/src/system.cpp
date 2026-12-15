@@ -2,10 +2,12 @@
 #include "gs/gif.hpp"
 #include "vif.hpp"
 #include "vu_micro.hpp"
+#include "control.hpp"
 #include "gs/gs.hpp"
 #include "gs/queue.hpp"
 #include "hw.hpp"
 #include "iop/iop.hpp"
+#include "iop/kernel.hpp"
 #include "iop/sif.hpp"
 #include "iop/sio2.hpp"
 #include "iop/spu2.hpp"
@@ -42,6 +44,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #ifndef __EMSCRIPTEN__
@@ -89,6 +92,7 @@ void frame_check();
 bool vblank_tick();
 void service();
 void finish();
+void disc_state(state::Stream &s);
 void on_present(const gs::DisplayRegs &regs);
 std::string card_note(const std::filesystem::path &state_file);
 }
@@ -389,18 +393,23 @@ void vblank() {
     report_load();
     time_frames();
     apply_presses();
+    control::frame_tick();  // after the scripted presses: the control port wins while it holds something
+    disc::tick();
+    iop::kernel::cd_tick();  // a tray error clears once detection has made the disc ready (or becomes NODISC on an empty tray)
     latch_pads();
     quick::frame_check();
     apply_patches(false);
     track_words();
     ee::live::frame_tick();   // code windows that settled are translated in the background, finished libraries come in here (docs/gvz.md)
     if (g_options.on_vblank) g_options.on_vblank();
+    control::vblank_end();  // the control port's pause: waits here, after the frame went to the drawing thread
     iop::sio2::flush_cards();
     if (g_options.trace_iop_modules && g_frames % 25 == 0) std::fprintf(stderr, "[frame] %llu prims %llu\n", static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(gs::primitives_drawn()));
     if (!g_options.frames_dir.empty() && frame_capture_requested(g_frames)) dump_frame();
     hw::vblank_start();
     iop::vblank(true);
-    schedule(hw::kEventVblankEnd + 100, now() + hblank_cycles() * 22u, [] { iop::vblank(false); });
+    const std::uint64_t vb_lines = (hw::crt_mode() == 0x50u || hw::crt_mode() == 0x53u) ? 45u : 22u;
+    schedule(hw::kEventVblankEnd + 100, now() + hblank_cycles() * vb_lines, [] { iop::vblank(false); });
     kernel::on_vblank_start();
     if (g_options.max_frames && g_frames >= g_options.max_frames) halt("frame limit reached");
     if (g_options.save_state_frame && g_frames == g_options.save_state_frame) g_state_request = g_file_state_request = true;
@@ -452,7 +461,15 @@ std::uint64_t rtc_seconds() {
     return static_cast<std::uint64_t>(std::time(nullptr));
 }
 
-std::uint64_t hblank_cycles() { return frame_cycles() * 2u / (g_options.pal ? 625u : 525u); }
+std::uint64_t hblank_cycles() {
+    switch (hw::crt_mode()) {
+    case 0x50u: return frame_cycles() / 525u;        // DTV 480p: 525 progressive lines/frame @ 59.94 Hz (31.468 kHz HBLANK)
+    case 0x51u: return frame_cycles() * 2u / 1125u;  // DTV 1080i: 562.5 lines/field
+    case 0x52u: return frame_cycles() / 750u;        // DTV 720p: 750 progressive lines/frame
+    case 0x53u: return frame_cycles() / 625u;        // DTV 576p: 625 progressive lines/frame @ 50 Hz
+    default: return frame_cycles() * 2u / (g_options.pal ? 625u : 525u);
+    }
+}
 
 void set_budget(Cpu &c, std::int64_t cycles) {
     g_base = now();
@@ -503,7 +520,7 @@ std::uint32_t video_scale() { return g_video_scale.load(std::memory_order_relaxe
 namespace {
 
 constexpr char kStateMagic[8] = {'P', 'S', '2', 'S', 'T', 'A', 'T', 'E'};
-constexpr std::uint32_t kStateVersion = 10;
+constexpr std::uint32_t kStateVersion = 11;
 
 std::function<void()> event_action(int id, std::uint64_t at) {
     if (id == hw::kEventVblank) return vblank;
@@ -533,8 +550,9 @@ void machine_state(state::Stream &s) {
     // 7 adds the SIF RPC endpoints kept per server (guest servers, their order) and the IOP-to-EE request packet ring (SIF RPC rework, PR #27);
     // 8 adds the IOP's low-level hardware timers (AllocHardTimer, SetTimerCompare, SetTimerMode) that raise an interrupt;
     // 9 adds the count of GS FINISH events that wait until the game has cleared CSR.FINISH;
-    // 10 adds the picture pace's last picture and a hold that is due (kernel.cpp, ps2/pace.hpp).
-    if (version != kStateVersion && !(s.loading() && (version >= 4 && version <= 9))) throw std::runtime_error("state file from another version");
+    // 10 adds the picture pace's last picture and a hold that is due (kernel.cpp, ps2/pace.hpp);
+    // 11 adds the drive's image/tray/generation and the pending menu insert (cdvd.cpp, quick_keys.inc).
+    if (version != kStateVersion && !(s.loading() && (version >= 4 && version <= 10))) throw std::runtime_error("state file from another version");
     s.set_version(version);
     s.tag("ee");
     s.pod(g_cpu);
@@ -563,6 +581,7 @@ void machine_state(state::Stream &s) {
     gif::state(s);
     iop::state(s);
     sif::state(s);
+    quick::disc_state(s);
     s.tag("end");
 }
 
@@ -617,6 +636,15 @@ void frame_check() {}
 bool vblank_tick() { return false; }
 void service() {}
 void finish() {}
+void disc_state(state::Stream &s) {
+    if (s.version() < 11) return;
+    std::uint64_t left = 0;
+    std::string path;
+    s.tag("swap");
+    s.pod(left);
+    s.str(path);
+    if (s.loading() && left) throw std::runtime_error("a pending disc insert cannot be restored in the browser");
+}
 void on_present(const gs::DisplayRegs &) {}
 std::string card_note(const std::filesystem::path &) { return {}; }
 }
@@ -630,6 +658,10 @@ void quick_watchdog() {}
 std::string quick_folder(const char *) { return {}; }
 std::string quick_newest_state() { return {}; }
 #endif
+
+std::atomic<const char *> g_live_compile_msg{nullptr};
+void set_live_compile_status(const char *msg) { g_live_compile_msg.store(msg, std::memory_order_release); }
+const char *live_compile_status() { return g_live_compile_msg.load(std::memory_order_acquire); }
 
 std::uint64_t frame_count() { return g_frames; }
 
@@ -736,6 +768,7 @@ void boot(std::uint32_t entry, const std::vector<std::string> &args) {
     kernel::reset();
     if (!g_options.disc_path.empty() && (!g_options.disc_program || !disc::is_open()) && !disc::open(g_options.disc_path))
         std::fprintf(stderr, "[ee] cannot open disc image %s\n", g_options.disc_path.c_str());
+    disc::set_tray(disc::Tray::closed);  // a boot starts with a disc in a closed tray, whatever an earlier run left
     iop::set_trace(g_options.trace_iop_modules, g_options.trace_iop_hle);
     iop::reset();
     std::vector<std::string> guest_args = args;
@@ -1030,6 +1063,7 @@ Rendered render_pending(bool surface, const std::function<void(const std::uint32
     crash::test_poll(crash::Thread::Gpu);
     return gs::render_pending([&](const gs::DisplayRegs &regs) {
         quick::on_present(regs);  // the picture for an F9 report is taken here, on the thread that may read the GPU
+        control::on_present(regs);  // and the control port's pictures (snap)
         if (before_present) before_present();
         if (surface) {
             gs::present(regs);

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <fstream>
 #include <set>
@@ -61,6 +62,19 @@ bool loaded_at(const ModuleInfo &m, std::uint32_t base) {
     for (std::uint32_t k = 0; k < m.check_count; ++k)
         if (ld32(base + m.checks[2 * k]) != m.checks[2 * k + 1]) return false;
     return true;
+}
+
+// While the game is stopped for a translation (ee_live.cpp) memory does not change: whether a fixed-base module's check words are in
+// place is then found once per module, not once per question (freeze_module_checks; 384 modules for one address in Star Ocean 3).
+bool g_checks_frozen = false;
+std::vector<signed char> g_frozen_verdict;  // per module of g_modules: -1 not asked yet, 0 not in place, 1 in place
+
+bool fixed_loaded(std::size_t k) {
+    const ModuleInfo &m = g_modules[k];
+    if (!g_checks_frozen) return loaded_at(m, m.fixed_base);
+    if (k >= g_frozen_verdict.size()) g_frozen_verdict.resize(k + 1, -1);
+    if (g_frozen_verdict[k] < 0) g_frozen_verdict[k] = loaded_at(m, m.fixed_base) ? 1 : 0;
+    return g_frozen_verdict[k] == 1;
 }
 
 // The word a call checks turns with each call, so every translated code word
@@ -130,7 +144,7 @@ const Instance *instance_for(std::uint32_t pc, bool needs_entry = false) {
         for (std::size_t k = 0; k < g_modules.size(); ++k) {
             const ModuleInfo &m = g_modules[k];
             if (g_ranks[k] != rank) continue;
-            if (m.fixed_base && pc - m.fixed_base < m.size && loaded_at(m, m.fixed_base)) {
+            if (m.fixed_base && pc - m.fixed_base < m.size && fixed_loaded(k)) {
                 if (std::any_of(g_instances.begin(), g_instances.end(), [&](const Instance &i) { return i.module == &m; })) continue;
                 const Instance *added = add_instance(m.fixed_base, &m, rank, &g_soft[k]);
                 if (!needs_entry || module_entry(*added, pc, unit)) return added;
@@ -162,6 +176,15 @@ const UnitInfo *unit_for(std::uint32_t pc) {
     return g_index[slot];
 }
 
+}  // namespace
+
+void freeze_module_checks(bool on) {
+    g_checks_frozen = on;
+    g_frozen_verdict.assign(on ? g_modules.size() : 0, -1);
+}
+
+namespace {
+
 void record_miss(std::uint32_t pc) {
     if (const Instance *m = instance_for(pc)) {
         char token[96];
@@ -187,14 +210,14 @@ void register_units(const UnitInfo *units, std::uint32_t count) {
     for (const UnitInfo &u : g_units) g_index[(u.base - g_origin) / g_unit_size] = &u;
 }
 
-void register_modules(const ModuleInfo *modules, std::uint32_t count) {
-    g_modules.assign(modules, modules + count);
-    g_ranks.assign(count, 0);
-    g_soft.assign(count, SoftIndex{});
+void register_modules(const ModuleInfo *modules, std::uint32_t count, const SoftChecks *soft) {
+    g_modules.clear();
+    g_ranks.clear();
+    g_soft.clear();
     g_max_rank = 0;
     g_instances.clear();
     g_module_span = 0;
-    for (std::uint32_t k = 0; k < count; ++k) g_module_span = std::max(g_module_span, modules[k].size);
+    add_modules_ranked(modules, count, 0, soft);
 }
 
 void add_modules(const ModuleInfo *modules, std::uint32_t count) { add_modules_ranked(modules, count, 0); }
@@ -224,11 +247,90 @@ int serving_rank(std::uint32_t pc) {
     return -1;
 }
 
+std::vector<ActiveQuickModule> active_quick_modules() {
+    std::vector<ActiveQuickModule> out;
+    for (const Instance &i : g_instances) {
+        if (i.rank != 0 || !i.module || !i.module->fixed_base || !i.module->size || !i.module->name) continue;
+        const ModuleInfo &m = *i.module;
+        if (!loaded_at(m, m.fixed_base)) continue;
+        bool has_better = false;
+        for (std::size_t k = 0; k < g_modules.size(); ++k) {
+            if (g_ranks[k] > 0 && g_modules[k].fixed_base == m.fixed_base && g_modules[k].name &&
+                std::strcmp(g_modules[k].name, m.name) == 0 && loaded_at(g_modules[k], m.fixed_base)) {
+                has_better = true;
+                break;
+            }
+        }
+        if (has_better) continue;
+        ActiveQuickModule q;
+        q.name = m.name;
+        q.base = m.fixed_base;
+        q.size = m.size;
+        for (std::uint32_t u = 0; u < m.count; ++u) {
+            const UnitInfo &unit = m.units[u];
+            const std::uint32_t words = unit.size >> 2;
+            for (std::uint32_t w = 0; w < words; ++w) {
+                if (!unit.entries[w]) continue;
+                const std::uint32_t pc = m.fixed_base + unit.base + (w << 2);
+                const UnitInfo *dummy = nullptr;
+                if (module_entry(i, pc, dummy)) q.entries.push_back(pc);
+            }
+        }
+        out.push_back(std::move(q));
+    }
+    return out;
+}
+
+bool first_active_quick_module(const std::function<bool(const char *name, std::uint32_t base, std::uint32_t size)> &want, ActiveQuickModule &out) {
+    for (const Instance &i : g_instances) {
+        if (i.rank != 0 || !i.module || !i.module->fixed_base || !i.module->size || !i.module->name ||
+            !want(i.module->name, i.module->fixed_base, i.module->size))
+            continue;
+        const ModuleInfo &m = *i.module;
+        if (!loaded_at(m, m.fixed_base)) continue;
+        bool has_better = false;
+        for (std::size_t k = 0; k < g_modules.size() && !has_better; ++k)
+            has_better = g_ranks[k] > 0 && g_modules[k].fixed_base == m.fixed_base && g_modules[k].name && std::strcmp(g_modules[k].name, m.name) == 0 &&
+                         loaded_at(g_modules[k], m.fixed_base);
+        if (has_better) continue;
+        out = ActiveQuickModule{};
+        out.name = m.name;
+        out.base = m.fixed_base;
+        out.size = m.size;
+        for (std::uint32_t u = 0; u < m.count && out.entries.empty(); ++u) {
+            const UnitInfo &unit = m.units[u];
+            for (std::uint32_t w = 0, words = unit.size >> 2; w < words; ++w) {
+                if (!unit.entries[w]) continue;
+                const std::uint32_t pc = m.fixed_base + unit.base + (w << 2);
+                const UnitInfo *dummy = nullptr;
+                if (module_entry(i, pc, dummy)) {
+                    out.entries.push_back(pc);
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 bool window_covered(std::uint32_t base, std::uint32_t size) {
-    // A module that holds the range, whatever base it begins at (windows are steps of 16 KiB in one area, and a window inside a
-    // translated one holds the same code).
-    for (const ModuleInfo &m : g_modules)
-        if (m.fixed_base && base >= m.fixed_base && base - m.fixed_base <= m.size && size <= m.size - (base - m.fixed_base) && loaded_at(m, m.fixed_base)) return true;
+    // A module can hold the watched range, or an aligned watched range can hold a whole offline module whose base is not 16 KiB aligned.
+    constexpr std::uint32_t kWindowUnit = 0x4000;
+    for (const ModuleInfo &m : g_modules) {
+        if (!m.fixed_base) continue;
+        const bool module_contains = base >= m.fixed_base && base - m.fixed_base <= m.size && size <= m.size - (base - m.fixed_base);
+        const bool aligned = size != 0 && (base & (kWindowUnit - 1)) == 0 && (size & (kWindowUnit - 1)) == 0;
+        const bool starts_in = base <= m.fixed_base;
+        const std::uint32_t lead = starts_in ? (m.fixed_base - base) : 0;
+        const bool fits = starts_in && lead <= size && m.size <= size - lead;
+        const std::uint64_t trail = fits
+            ? (static_cast<std::uint64_t>(size) - lead - m.size)
+            : 0;
+        const bool window_contains =
+            aligned && starts_in && lead < kWindowUnit && fits && trail < kWindowUnit;
+        if ((module_contains || window_contains) && loaded_at(m, m.fixed_base)) return true;
+    }
     return false;
 }
 

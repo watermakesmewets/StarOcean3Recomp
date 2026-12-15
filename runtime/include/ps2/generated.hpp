@@ -35,8 +35,9 @@ struct ModuleInfo {
     std::uint32_t count;
 };
 
+struct SoftChecks;
 void register_units(const UnitInfo *units, std::uint32_t count);
-void register_modules(const ModuleInfo *modules, std::uint32_t count);
+void register_modules(const ModuleInfo *modules, std::uint32_t count, const SoftChecks *soft = nullptr);
 // More modules while the game runs (runtime/src/ee_live.cpp): the table stays valid for as long as the game runs.
 void add_modules(const ModuleInfo *modules, std::uint32_t count);
 // True when some module of a code window is in place (its checked words are what the memory holds now) where pc is.

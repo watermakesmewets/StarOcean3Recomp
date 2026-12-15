@@ -57,21 +57,33 @@ def run(args):
     disc = Path(args.disc) if args.disc else ROOT / "games" / game / "disc.iso"
     exe = Path(args.exe) if args.exe else ROOT / "build" / f"native-{game}" / "ps2run.exe"
     state = Path(args.state).resolve() if args.state else None
+    game_dir = Path(args.game_dir).resolve() if args.game_dir else None
     work = Path(tempfile.mkdtemp(prefix="hitches_"))
     frames_path = Path(args.frames).resolve() if args.frames else work / "frames.txt"
     log_path = Path(args.log).resolve() if args.log else work / "run.log"
     try:
-        cmd = [str(exe), str(program_path), "--disc", str(disc), "--replay", str(inputs), "--quick-dir", str(work)]
+        cmd = [str(exe)]
+        if head.get("disc-program") != "1":
+            cmd.append(str(program_path))
+        cmd += ["--disc", str(disc), "--replay", str(inputs), "--quick-dir", str(work)]
+        if game_dir:
+            cmd += ["--game-dir", str(game_dir)]
         if not args.headless:
             cmd.append("--window")
+        card_kind = head.get("card", "")
+        card = None
         if state:
             cmd += ["--load-state", str(state)]
-            card = Path(str(state) + ".ps2")
+            card = Path(str(inputs) + ".ps2") if card_kind == "file" else Path(str(state) + ".ps2")
+        elif card_kind == "file":
+            card = Path(str(inputs) + ".ps2")
+        if card is not None:
             if card.exists():
                 shutil.copyfile(card, work / "card.ps2")
-            # No card beside the state: a card that is not there yet, which the game sees as a new, unformatted card. That is what the
-            # player had (the .cmd files give --memcard my-save.ps2 before the first save); without any card the game goes another way
-            # at once (frame 55875 of the arena session).
+            elif card_kind in ("file", "state"):
+                raise FileNotFoundError(f"the card of the recording is missing: {card}")
+        if card_kind != "none" and (card is not None or state or card_kind == "new"):
+            # No existing card means a new, unformatted card, as when the player first started with --memcard naming a new file.
             cmd += ["--memcard", str(work / "card.ps2")]
         env = dict(os.environ)
         env["PS2_FRAME_LOG"] = str(frames_path)
@@ -181,6 +193,7 @@ def main():
     ap.add_argument("recording", nargs="?", help="the .inputs recording")
     ap.add_argument("--state", help="the state the recording began from")
     ap.add_argument("--game")
+    ap.add_argument("--game-dir", help="game folder for caches and build inputs (default: from the disc location)")
     ap.add_argument("--program")
     ap.add_argument("--disc")
     ap.add_argument("--exe")

@@ -48,6 +48,37 @@ int main() {
     ps2::vu::kick(1, 0);
     check(ps2::gs::g_state.ctx[0].frame == 0x1111, "a normal kick sets FRAME_1");
 
+    // XGKICK, then SQ vf1 with the end bit, then its delay slot: the store finishes the packet's last A+D qword.
+    const std::uint32_t delayed_store[] = {0x80000EFCu, 0x000002FFu, 0x03E10801u, 0x400002FFu, 0x8000033Cu, 0x000002FFu};
+    std::memset(ps2::g_vu1_code, 0, sizeof ps2::g_vu1_code);
+    std::memcpy(ps2::g_vu1_code, delayed_store, sizeof delayed_store);
+    ps2::vu::reset();
+    ps2::vu::code_changed(1);
+    std::memset(ps2::g_vu1_mem, 0, sizeof ps2::g_vu1_mem);
+    put(0, tag(1, true, 1), 0xE);
+    put(1, 0xB3, 0xB3);
+    ps2::vu::regs(1).vf[1].w[0] = 0x6666;
+    ps2::vu::regs(1).vf[1].w[2] = 0x4C;
+    ps2::gs::g_state.ctx[0].frame = 0;
+    ps2::vu::run(1, 0);
+    check(ps2::gs::g_state.ctx[0].frame == 0x6666, "the pair after XGKICK stores the packet's last qword before the GIF reads it");
+
+    const std::uint32_t kick_in_delay_slot[] = {0x8000033Cu, 0x400002FFu, 0x80000EFCu, 0x000002FFu};
+    std::memcpy(ps2::g_vu1_code, kick_in_delay_slot, sizeof kick_in_delay_slot);
+    ps2::vu::reset();
+    ps2::vu::code_changed(1);
+    std::memset(ps2::g_vu1_mem, 0, sizeof ps2::g_vu1_mem);
+    frame_packet(0, 0x7777);
+    ps2::gs::g_state.ctx[0].frame = 0;
+    ps2::vu::run(1, 0);
+    check(ps2::gs::g_state.ctx[0].frame == 0x7777, "XGKICK in an E-bit delay slot sends its packet before the program returns");
+    frame_packet(0, 0x9999);
+    const std::uint32_t next_program[] = {0x8000033Cu, 0x400002FFu, 0x8000033Cu, 0x000002FFu};
+    std::memcpy(ps2::g_vu1_code, next_program, sizeof next_program);
+    ps2::vu::code_changed(1);
+    ps2::vu::run(1, 0);
+    check(ps2::gs::g_state.ctx[0].frame == 0x7777, "a delay-slot kick is not sent again by the next program");
+
     // The bad packet at 0x200 runs round the memory; the next kick's packet must still be read as a packet.
     runaway(0x200);
     ps2::vu::kick(1, 0x200);

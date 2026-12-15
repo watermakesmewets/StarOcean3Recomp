@@ -1086,12 +1086,13 @@ private:
 
 void generate(const std::vector<Translation> &translations, const CodegenOptions &options) {
     fs::create_directories(ps2::os::path(options.output));
-    std::ostringstream header, table, modules, soft_cases;
+    std::ostringstream header, table, modules, soft_cases, module_soft;
     // A live library (options.live_stamp, runtime/src/ee_live.cpp) is compiled against the live variant of the runtime headers: the
     // runner's functions are reached through a table (ps2/ee_live_abi.hpp), defined once in table.cpp.
     const bool live = options.live_stamp != 0;
     header << "#pragma once\n\n" << (live ? "#define PS2_LIVE_EE 1\n" : "") << "#include \"ps2/generated.hpp\"\n\nnamespace gen {\n";
     if (live) table << "#define PS2_LIVE_EE 1\n#define PS2_LIVE_EE_DEFINE 1\n#include \"ps2/ee_live_abi.hpp\"\n";
+    else table << "#include \"ps2/ee_live.hpp\"\n";
     table << "#include \"units.hpp\"\n\nnamespace gen {\n\n";
     std::size_t written = 0, main_units = 0, module_count = 0;
     std::vector<std::string> unit_names;
@@ -1115,16 +1116,25 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
         for (const auto &[at, value] : t.checks) table << std::format("{}, {}, ", hex(at), hex(value));
         table << "};\n\n";
         modules << std::format("    {{\"{}\", {}, {}, {}checks, {}u, {}units, {}u}},\n", t.name, hex(t.fixed_base), hex(t.size), t.prefix, t.checks.size(), t.prefix, rows.size());
-        if (live && !t.soft.empty()) {
+        if (!t.soft.empty()) {
             table << "const std::uint32_t " << t.prefix << "soft[] = {";
             for (const std::uint32_t word : t.soft) table << hex(word) << ", ";
             table << "};\n\n";
-            soft_cases << std::format("    case {}u: *count = {}u; return gen::{}soft;\n", module_count, t.soft.size(), t.prefix);
+            if (live) soft_cases << std::format("    case {}u: *count = {}u; return gen::{}soft;\n", module_count, t.soft.size(), t.prefix);
+        }
+        if (!live) {
+            module_soft << "    {";
+            if (!t.soft.empty()) module_soft << "gen::" << t.prefix << "soft, " << t.soft.size() << "u";
+            else module_soft << "nullptr, 0u";
+            module_soft << "},\n";
         }
         ++module_count;
     }
     header << "}\n";
-    if (module_count) table << "const ps2::ModuleInfo kModules[] = {\n" << modules.str() << "};\n\n";
+    if (module_count) {
+        table << "const ps2::ModuleInfo kModules[] = {\n" << modules.str() << "};\n\n";
+        if (!live) table << "const ps2::SoftChecks kSoftModules[] = {\n" << module_soft.str() << "};\n\n";
+    }
     if (live) {
         table << "}\n\n";
         table << "#if defined(_WIN32)\n#define PS2_LIVE_EXPORT extern \"C\" __declspec(dllexport)\n#else\n"
@@ -1144,7 +1154,7 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
               << soft_cases.str() << "    default: break;\n    }\n    return nullptr;\n}\n";
     } else {
         table << "}\n\nvoid register_generated_code() { ps2::register_units(gen::kUnits, " << main_units << "u);";
-        if (module_count) table << " ps2::register_modules(gen::kModules, " << module_count << "u);";
+        if (module_count) table << " ps2::register_modules(gen::kModules, " << module_count << "u, gen::kSoftModules);";
         table << " }\n";
     }
     write_if_changed(ps2::os::path(options.output) / "units.hpp", header.str());

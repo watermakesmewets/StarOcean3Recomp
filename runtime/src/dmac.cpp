@@ -558,8 +558,16 @@ void write(std::uint32_t a, std::uint32_t v) {
         switch (a - kBase[ch]) {
         case 0x00: {
             const bool was = c.chcr & 0x100u;
-            c.chcr = v;
-            if (!(v & 0x100u)) {
+            if (was) {
+                // On real PS2 EE DMAC hardware, writing Dn_CHCR while STR=1 only modifies STR (bit 8);
+                // all other bits (including TAG[31:16], which libmpeg/viBufPause reads back after pausing ch4)
+                // are preserved. Clobbering TAG to 0 caused viBufResume to restart ch4 with ID=0 (REFE),
+                // prematurely terminating the toIPU chain and deadlocking SO3's viBuf after frame 1.
+                c.chcr = (c.chcr & ~0x100u) | (v & 0x100u);
+            } else {
+                c.chcr = v;
+            }
+            if (!(c.chcr & 0x100u)) {
                 c.paused = false;
                 g_start_pending &= ~(1u << ch);
                 if (ch == 1) {
@@ -568,7 +576,7 @@ void write(std::uint32_t a, std::uint32_t v) {
                         schedule(hw::kEventVif1Read, UINT64_MAX, [] {});
                 }
             }
-            if (!was && (v & 0x100u)) {
+            if (!was && (c.chcr & 0x100u)) {
                 if (g_enable & kHold) g_start_pending |= 1u << ch;
                 else start(ch);
             }

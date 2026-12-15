@@ -44,6 +44,7 @@ struct Unit {
     std::uint32_t code_mask;
     std::uint32_t data_qwords;
     std::uint32_t tpc;
+    std::uint32_t kick_address = 0, kick_wait = 0;
     vuops::FlagPipe *pipe = nullptr;
     // What a branch reads of the integer registers: the values from before the
     // previous instruction when that one wrote them (see BranchView).
@@ -565,6 +566,17 @@ void xgkick(Unit &u, std::uint32_t address) {
     }
 }
 
+void flush_kick(Unit &u) {
+    if (!u.kick_wait) return;
+    u.kick_wait = 0;
+    xgkick(u, u.kick_address);
+}
+
+// The GIF starts after the pair that follows XGKICK: that pair can still write the packet's last qword.
+void tick_kick(Unit &u) {
+    if (u.kick_wait && --u.kick_wait == 0) xgkick(u, u.kick_address);
+}
+
 // A VU branch that reads an integer register the instruction right before it
 // wrote sees the value from before that write: the integer pipeline commits
 // after the branch unit reads, and compiled game code counts on it (a loop
@@ -573,7 +585,7 @@ void xgkick(Unit &u, std::uint32_t address) {
 // delay it. PCSX2 calls this the branch VI delay.
 struct BranchView {
     struct Step {
-        std::uint16_t before[16] = {};
+        std::uint16_t before = 0;
         std::uint8_t def = 0;
     };
     // A ring of four: at(0) is the instruction before the one about to run, at(3) the oldest. A new step takes the
@@ -596,16 +608,19 @@ struct BranchView {
             else break;
         }
         std::memcpy(view, r.vi, sizeof view);
-        view[reg] = at(j).before[reg];
+        view[reg] = at(j).before;
         u.branch_vi = view;
     }
-    // Keep the registers as they are before this instruction for the next one.
-    void snapshot(const Vu0Regs &r, std::uint16_t (&now)[16]) const { std::memcpy(now, r.vi, sizeof now); }
-    void commit(const std::uint16_t (&was)[16], std::uint32_t lo, std::uint32_t hi) {
+    // Only the value of the register written by this instruction is read from the history.
+    unsigned snapshot(const Vu0Regs &r, std::uint32_t lo, std::uint32_t hi, std::uint16_t &before) const {
+        const unsigned reg = vi_written_reg(lo, hi);
+        before = reg ? r.vi[reg] : 0;
+        return reg;
+    }
+    void commit(std::uint16_t was, unsigned reg, std::uint32_t lo) {
         head = (head - 1u) & 3u;
         Step &s = ring[head];
-        std::memcpy(s.before, was, sizeof s.before);
-        const unsigned reg = vi_written_reg(lo, hi);
+        s.before = was;
         s.def = static_cast<std::uint8_t>(reg == 0 ? 0 : branch_delay_exempt(lo) ? (0x80u | reg) : reg);
     }
 };
@@ -717,7 +732,12 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
         // ITOP in the VIF0. Sharing them lost VU1 its TOP whenever the VIF0 started a program, and gave VU0 whatever VU1 had latched.
         case 0x68: store_vi(r, it, u.code == g_vu1_code ? g_top : 0u); break;
         case 0x69: store_vi(r, it, u.code == g_vu1_code ? g_itop : vif::itop(0)); break;
-        case 0x6C: xgkick(u, r.vi[is]); break;
+        case 0x6C:
+            // A second XGKICK waits for the first packet, so flush it before accepting this one.
+            flush_kick(u);
+            u.kick_address = r.vi[is];
+            u.kick_wait = 2;
+            break;
         case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x78: case 0x79: case 0x7A: case 0x7C: case 0x7D: case 0x7E:
             vuops::efu(r, index, fs, fsf);
             break;
@@ -1075,6 +1095,20 @@ std::string describe_packet(std::uint32_t address) {
     return out;
 }
 
+void trace_bad_kick(std::uint32_t reg, std::uint64_t lo, std::uint64_t hi) {
+    if (!g_kick_count) return;
+    std::uint32_t entry = 0;
+    std::uint64_t key = 0;
+    bool compiled = false;
+    current_program(entry, key, compiled);
+    const KickNote &kick = g_kicks[(g_kick_count - 1) & 7u];
+    std::fprintf(stderr, "[vu1-trace] bad PATH1 at emulated frame %llu: kicked at 0x%03X (%u qwords) by entry 0x%04X (key %016llX, %s), A+D 0x%02X payload %016llX %016llX\n",
+                 static_cast<unsigned long long>(frame_count()), kick.address, kick.qwords, entry, static_cast<unsigned long long>(key), compiled ? "compiled" : "interpreted", reg,
+                 static_cast<unsigned long long>(hi), static_cast<unsigned long long>(lo));
+    std::fprintf(stderr, "%s", describe_packet(kick.address).c_str());
+    vif::describe_vu1();
+}
+
 std::uint64_t runaway_kicks() { return g_runaway_total; }
 
 void runaway_summary() {
@@ -1419,7 +1453,7 @@ void run_fast(int n, std::uint32_t address) {
     if (count && ++calls % 20000 == 0) std::fprintf(stderr, "[vu1] %llu calls, %llu instructions\n", (unsigned long long)calls, (unsigned long long)total);
     BranchView view;
     for (std::uint32_t steps = 0; steps < 1'000'000; ++steps, ++total) {
-        if (!(steps & 0xFFu) && halted()) return;  // the window was closed: a program that does not end must not hold the close up for seconds
+        if (!(steps & 0xFFu) && halted()) { flush_kick(u); return; }  // the window was closed: a program that does not end must not hold the close up for seconds
         std::uint32_t lo, hi;
         std::memcpy(&lo, u.code + pc, 4);
         std::memcpy(&hi, u.code + pc + 4, 4);
@@ -1440,8 +1474,8 @@ void run_fast(int n, std::uint32_t address) {
         }
         read_q(u, pipe, r, current, hi);
         fast_upper(r, d, out);
-        std::uint16_t was[16];
-        view.snapshot(r, was);
+        std::uint16_t was;
+        const unsigned written = view.snapshot(r, lo, hi, was);
         view.arm(u, r);
         if (hi & 0x80000000u) {
             r.i = lo;
@@ -1453,7 +1487,7 @@ void run_fast(int n, std::uint32_t address) {
             if (branch && record_jumps && n == 1 && ((lo >> 25) == 0x24u || (lo >> 25) == 0x25u)) lookup(target);
         }
         u.branch_vi = nullptr;
-        view.commit(was, lo, hi);
+        view.commit(was, written, lo);
         if (out.target > 0) {
             Reg128 &dst = out.target == kAcc ? r.acc : r.vf[out.target];
             for (int i = 0; i < 4; ++i)
@@ -1476,13 +1510,16 @@ void run_fast(int n, std::uint32_t address) {
         r.vf[0].w[2] = 0;
         r.vf[0].w[3] = fp::kOne;
         r.vi[0] = 0;
+        tick_kick(u);
         if (ending) {
+            flush_kick(u);
             pipe.flush_q(r);
             r.tpc = pc;
             return;
         }
         if (hi & 0x40000000u) ending = true;
     }
+    flush_kick(u);
     std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", n, address);
     if (std::getenv("PS2_VU_TRACE_STUCK")) {  // where a program that never ends is stuck
         std::fprintf(stderr, "[vu%d] stuck at pc 0x%04X, vi:", n, pc);
@@ -1545,7 +1582,7 @@ void run_reference(int n, std::uint32_t address) {
     bool ending = false;
     BranchView view;
     for (std::uint32_t steps = 0; steps < 1'000'000; ++steps) {
-        if (!(steps & 0xFFu) && halted()) return;  // the window was closed: a program that does not end must not hold the close up for seconds
+        if (!(steps & 0xFFu) && halted()) { flush_kick(u); return; }  // the window was closed: a program that does not end must not hold the close up for seconds
         std::uint32_t lo, hi;
         std::memcpy(&lo, u.code + pc, 4);
         std::memcpy(&hi, u.code + pc + 4, 4);
@@ -1564,8 +1601,8 @@ void run_reference(int n, std::uint32_t address) {
         read_q(u, pipe, r, current, hi);
         UpperOut out = upper(r, hi);
         bool branch = false;
-        std::uint16_t was[16];
-        view.snapshot(r, was);
+        std::uint16_t was;
+        const unsigned written = view.snapshot(r, lo, hi, was);
         view.arm(u, r);
         if (hi & 0x80000000u) {
             r.i = lo;
@@ -1576,7 +1613,7 @@ void run_reference(int n, std::uint32_t address) {
             if (branch && n == 0 && (lo >> 25) == 0x25u) note_vu0_call(target);
         }
         u.branch_vi = nullptr;
-        view.commit(was, lo, hi);
+        view.commit(was, written, lo);
         commit(r, out);
         if (out.target >= 0 && out.flags) pipe.set_mac(r.mac, r.status);
         if (u.fsset >= 0) {
@@ -1592,7 +1629,9 @@ void run_reference(int n, std::uint32_t address) {
         r.vf[0].w[2] = 0;
         r.vf[0].w[3] = fp::kOne;
         r.vi[0] = 0;
+        tick_kick(u);
         if (ending) {
+            flush_kick(u);
             if (log_calls && n == 0) log_state("vu0ret");
             pipe.flush_q(r);
             r.tpc = pc;
@@ -1600,6 +1639,7 @@ void run_reference(int n, std::uint32_t address) {
         }
         if (hi & 0x40000000u) ending = true;
     }
+    flush_kick(u);
     std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", n, address);
     if (std::getenv("PS2_VU_TRACE_STUCK")) {  // where a program that never ends is stuck
         std::fprintf(stderr, "[vu%d] stuck at pc 0x%04X, vi:", n, pc);

@@ -74,6 +74,7 @@ else()
         runtime/src/os.cpp
         runtime/src/dispatch.cpp
         runtime/src/system.cpp
+        runtime/src/control.cpp
         runtime/src/kernel.cpp
         runtime/src/hw.cpp
         runtime/src/cop.cpp
@@ -148,6 +149,18 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2dispatchmoduletest PRIVATE synchronization)
     endif()
+    # A weak fixed-window entry whose head changes drops only that entry: ninja ps2dispatchwindowsofttest
+    add_executable(ps2dispatchwindowsofttest EXCLUDE_FROM_ALL tests/dispatch_window_soft.cpp)
+    target_link_libraries(ps2dispatchwindowsofttest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2dispatchwindowsofttest PRIVATE synchronization)
+    endif()
+    # An offline fixed-base module inside an aligned code window, no game needed: ninja ps2dispatchwindowcoveragetest
+    add_executable(ps2dispatchwindowcoveragetest EXCLUDE_FROM_ALL tests/dispatch_window_coverage.cpp)
+    target_link_libraries(ps2dispatchwindowcoveragetest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2dispatchwindowcoveragetest PRIVATE synchronization)
+    endif()
     # The optimised library after a quick one serves what the quick one did, a made-up program and code image, needs a C++ compiler on
     # the PATH and takes a minute or two: ninja ps2eeliveupgradetest
     add_executable(ps2eeliveupgradetest EXCLUDE_FROM_ALL tests/ee_live_upgrade.cpp)
@@ -180,6 +193,9 @@ if(NOT EMSCRIPTEN)
     # the picture pace's hold (runtime/include/ps2/pace.hpp) with made-up games, no game and no runtime needed: ninja ps2pacetest
     add_executable(ps2pacetest EXCLUDE_FROM_ALL tests/pace.cpp)
     target_include_directories(ps2pacetest PRIVATE runtime/include)
+    # the bounded caches that age out instead of being emptied (runtime/src/aging_map.hpp): ninja ps2agingmaptest
+    add_executable(ps2agingmaptest EXCLUDE_FROM_ALL tests/aging_map.cpp)
+    target_include_directories(ps2agingmaptest PRIVATE runtime/src)
     # the lines of the picture each video mode shows (480p must not be cut like a TV picture): ninja ps2displaylinestest
     add_executable(ps2displaylinestest EXCLUDE_FROM_ALL tests/display_lines.cpp)
     target_include_directories(ps2displaylinestest PRIVATE runtime/src)
@@ -603,8 +619,8 @@ if(PS2_GENERATED)
 
     add_executable(ps2run host/main.cpp host/crash.cpp)  # crash.cpp: the lines a crash writes to the log
     target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-        target_sources(ps2run PRIVATE host/profile.cpp)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|aarch64|arm64")
+        target_sources(ps2run PRIVATE host/profile.cpp)  # PS2_PROFILE=<file>: SIGPROF sampling (x86-64 and ARM64)
         target_compile_definitions(ps2run PRIVATE PS2_PROFILE)
     elseif(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
         target_sources(ps2run PRIVATE host/profile_win.cpp)
@@ -628,7 +644,18 @@ if(PS2_GENERATED)
     endif()
     find_package(SDL2 QUIET)
     if(SDL2_FOUND AND NOT EMSCRIPTEN)
-        target_sources(ps2run PRIVATE host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
+        # The quick menu's font is Windows' Bahnschrift, which may not be redistributed: a checkout without host/quickmenu_font.inc
+        # bakes it here from the builder's own copy (needs Python with Pillow).
+        if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host/quickmenu_font.inc")
+            find_package(Python3 COMPONENTS Interpreter REQUIRED)
+            execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_quickmenu_assets.py" --font-only
+                            RESULT_VARIABLE quickmenu_font_result)
+            if(NOT quickmenu_font_result EQUAL 0)
+                message(FATAL_ERROR "Could not bake host/quickmenu_font.inc: run tools/gen_quickmenu_assets.py --font-only "
+                                    "(Python with Pillow, and Bahnschrift from Windows 10/11 or --font <ttf>)")
+            endif()
+        endif()
+        target_sources(ps2run PRIVATE host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp host/so3_voice.cpp host/so3_cheats.cpp host/so3_quests.cpp host/storyguide.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_WINDOW)
         if(WIN32 AND PS2_WIN_STATIC AND TARGET SDL2::SDL2-static)
             target_link_libraries(ps2run PRIVATE SDL2::SDL2-static)
@@ -652,7 +679,7 @@ if(PS2_GENERATED)
             set_target_properties(ps2run PROPERTIES WIN32_EXECUTABLE ON)
         endif()
         # the game controller path tested with SDL's virtual controllers, no game needed: ninja -C build/native-<game> ps2padtest
-        add_executable(ps2padtest EXCLUDE_FROM_ALL host/pad_test.cpp host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
+        add_executable(ps2padtest EXCLUDE_FROM_ALL host/pad_test.cpp host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp host/so3_voice.cpp host/so3_cheats.cpp host/so3_quests.cpp host/storyguide.cpp)
         target_include_directories(ps2padtest PRIVATE runtime/src)
         target_link_libraries(ps2padtest PRIVATE ps2runtime SDL2::SDL2)
     endif()

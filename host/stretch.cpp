@@ -339,8 +339,11 @@ void SoundPipe::render(std::int16_t *out, std::size_t frames, double now, void (
     if (!config_.stretch) {
         made = stretcher_.pull(out, frames, 1.0);
     } else {
-        if (starved_ && waiting_ms >= config_.restart_ms) {
+        if (starved_ && cap_muted_ && waiting_ms >= config_.restart_ms && choose_tempo(now, waiting_ms) <= 1.0 / config_.max_ratio + 1e-9)
+            ;  // still too slow for anything but the cap: stay quiet rather than buzz again
+        else if (starved_ && waiting_ms >= config_.restart_ms) {
             starved_ = false;
+            cap_muted_ = false;
             if (playing_) fade_in_ = true;
         }
         if (!starved_) {
@@ -358,9 +361,15 @@ void SoundPipe::render(std::int16_t *out, std::size_t frames, double now, void (
             if (tempo > kEnter) tempo = 1.0;
             capped = tempo <= 1.0 / config_.max_ratio + 1e-9;
             made = stretcher_.pull(out, frames, tempo);
-            if (made < frames) {
+            if (!capped) capped_since_ = -1.0;
+            else if (capped_since_ < 0.0) capped_since_ = now;
+            // held at the cap too long (a load, not a slow scene): fade out and wait for the game instead of buzzing
+            const bool held_at_cap = capped && config_.cap_hold_ms > 0.0 && now - capped_since_ >= config_.cap_hold_ms / 1000.0;
+            if (made < frames || held_at_cap) {
                 if (made > 0) fade(out, made, false);
                 starved_ = true;
+                cap_muted_ = held_at_cap && made == frames;
+                capped_since_ = -1.0;
             }
         }
     }

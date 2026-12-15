@@ -1,15 +1,18 @@
 // No game data: damaged or crafted input from a disc image must be refused cleanly, never crash, over-read, allocate gigabytes
 // or loop for ever. Covers the ISO 9660 directory walk (disc.cpp), reading a whole file from the disc (iop/cdvd.cpp), the IOP
 // module loader (iop/kernel.cpp) and the boot ELF loader (system.cpp), each with tiny hand-made images, plus one valid image of
-// each kind that must still load as before. Build: ninja ps2discinputtest, run build/.../ps2discinputtest (prints
-// "disc input: 0 failed").
+// each kind that must still load as before. Disc-change tests use real IOP/EE read jobs, v11/v10 state streams and recorded
+// swap/insert operations: no read may complete against another medium, and a replay must reproduce every insert.
+// Build: ninja ps2discinputtest, run build/.../ps2discinputtest (prints "disc input: 0 failed").
 #include "eerecomp_gen.hpp"
 #include "elf.hpp"
 #include "iop/iop.hpp"
 #include "iop/kernel.hpp"
+#include "iop/sif.hpp"
 #include "ps2/disc.hpp"
 #include "ps2/disc_bundle.hpp"
 #include "ps2/memory.hpp"
+#include "ps2/state.hpp"
 #include "ps2/system.hpp"
 
 #include <chrono>
@@ -17,11 +20,20 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace ps2::iop::kernel {
 std::vector<std::uint8_t> read_disc_file(const std::string &path);
+}
+
+namespace ps2::quick {
+void change_disc_at(std::uint64_t frame);
+void disc_state_at(ps2::state::Stream &s, std::uint64_t frame);
+void replay_disc_at(std::uint64_t frame);
+void record_stop();
 }
 
 namespace {
@@ -360,8 +372,8 @@ void elf_tests() {
             add_ph(6 + i, 0, 0x01E00000u, 0u, 0x8000u, 7u);       // 50 overlay headers sharing one 32 KiB slot (2 x 16 KiB units)
 
         const auto wins = recomp::code_windows(elf);
-        check(wins.size() == 2 && wins[0] == 0x01E00000u && wins[1] == 0x01E04000u,
-              "code_windows: ignores 0-size and out-of-RAM headers and bounds stepping to the overlay slot");
+        check(wins.size() == 1 && wins[0] == 0x01E00000u,
+              "code_windows: ignores 0-size and out-of-RAM headers and groups duplicate overlay bases");
         const auto img = recomp::Image::load(elf);
         check(img.segments().size() == 2 && img.segments()[0].address == 0x00100000u &&
               img.segments()[1].address == 0x00200000u && img.segments()[1].bytes.size() == 0x3000u,
@@ -473,10 +485,477 @@ void disc_bundle_tests() {
     std::filesystem::remove(bundle_path, ec);
 }
 
+// ---- the tray: a disc change while the game runs (docs/disc-boot.md, "A second disc") ----
+
+void tray_tests() {
+    const std::size_t S = disc::kSector;
+    iop::reset();  // installs the drive's state (cdvd.cpp), which cd_status reads
+    auto a = image(20, S);
+    std::size_t at = dots(a, 20 * S, 20, 20);
+    record(a, at, 30, 100, false, "A.BIN;1");
+    std::memset(a.data() + 30 * S, 0xA5, 100);
+    open_image(a, "first.iso");
+    check(disc::tray() == disc::Tray::closed && disc::path() == "first.iso", "tray: a mounted image is in a closed tray, and is the one in the drive");
+    check(iop::kernel::cd_disk_type() == 0x14 && iop::kernel::cd_disk_ready() == 2 && iop::kernel::cd_tray_open() == false, "tray closed: PS2DVD and ready, as before");
+    std::uint8_t buf[2 * S];
+    std::memset(buf, 0xFF, sizeof buf);
+    check(disc::read(30, 2, buf) && buf[0] == 0xA5, "tray closed: the file's sectors read");
+
+    disc::open_tray();
+    check(disc::tray() == disc::Tray::open && disc::path() == "first.iso", "tray open: open, and the image that was in it is still named");
+    check(!disc::find("A.BIN").has_value() && !disc::find("cdrom0:\\A.BIN;1", 1).has_value(), "tray open: nothing is found on the disc");
+    std::memset(buf, 0xFF, sizeof buf);
+    const bool delivered = disc::read(30, 2, buf);
+    bool all_zero = true;
+    for (std::uint8_t byte : buf) all_zero = all_zero && byte == 0;
+    check(!delivered && all_zero, "tray open: a read is not delivered, and leaves zeroes");
+    check(iop::kernel::cd_disk_type() == 0x00 && iop::kernel::cd_disk_ready() == 6 && iop::kernel::cd_status() == 0x01 && iop::kernel::cd_tray_open(),
+          "tray open: NODISC, not ready, shell open");
+    check(iop::kernel::cd_error() == 0x11, "tray open: the drive's error is CDVD_ERR_OPENS");
+    std::string program, why;
+    std::vector<std::uint8_t> elf;
+    check(!disc::read_boot_elf(program, elf, why) && !why.empty(), "tray open: there is no boot program to read");
+    for (int i = 0; i < 40; ++i) disc::tick();
+    check(disc::tray() == disc::Tray::open, "tray open: ticking does not close it by itself");
+
+    disc::close_tray();
+    check(disc::tray() == disc::Tray::detecting && !disc::find("A.BIN").has_value(), "tray closed: the disc is detected first, and not found meanwhile");
+    check(iop::kernel::cd_disk_type() == 0x01 && iop::kernel::cd_disk_ready() == 6 && iop::kernel::cd_status() == 0x02 && !iop::kernel::cd_tray_open(),
+          "tray closed: DETECT, not ready, spin");
+    for (int i = 0; i < 29; ++i) disc::tick();
+    check(disc::tray() == disc::Tray::detecting, "tray closed: still detecting half a second minus one frame later");
+    disc::tick();
+    check(disc::tray() == disc::Tray::closed && disc::find("A.BIN").has_value() && iop::kernel::cd_disk_type() == 0x14 && iop::kernel::cd_disk_ready() == 2,
+          "tray closed: detected after 30 frames, PS2DVD and ready again");
+
+    check(!disc::insert("ps2-no-such-disc.iso") && disc::tray() == disc::Tray::closed && disc::path() == "first.iso" && disc::find("A.BIN").has_value(),
+          "insert: an image that cannot be opened leaves the tray and the disc as they were");
+    disc::open_tray();
+    check(!disc::insert("ps2-no-such-disc.iso") && disc::tray() == disc::Tray::open && disc::path() == "first.iso", "insert: with the tray open, a bad image leaves it open");
+
+    // a second disc from a file (what --disc2 gives): put in while the tray is open, the drive detects it, then it is the one in use
+    auto b = image(20, S);
+    at = dots(b, 20 * S, 20, 20);
+    record(b, at, 31, 50, false, "B.BIN;1");
+    std::memset(b.data() + 31 * S, 0x5B, 50);
+    const auto second = std::filesystem::temp_directory_path() / "ps2-disc-tray-test-second.iso";
+    { std::ofstream(second, std::ios::binary).write(reinterpret_cast<const char *>(b.data()), static_cast<std::streamsize>(b.size())); }
+    check(disc::insert(second.string()) && disc::tray() == disc::Tray::detecting && disc::path() == second.string(), "insert: the second image is in the drive, being detected");
+    check(!disc::find("B.BIN").has_value() && iop::kernel::cd_disk_type() == 0x01, "insert: not found and DETECT until the drive is ready");
+    for (int i = 0; i < 30; ++i) disc::tick();
+    std::memset(buf, 0xFF, sizeof buf);
+    check(disc::tray() == disc::Tray::closed && disc::find("B.BIN").has_value() && !disc::find("A.BIN").has_value(), "insert: detected; the second disc's files, not the first's");
+    check(disc::read(31, 1, buf) && buf[0] == 0x5B && disc::read(30, 1, buf) && buf[0] == 0, "insert: the second disc's sectors");
+    check(iop::kernel::cd_tray_req(0) == 1 && disc::tray() == disc::Tray::open && iop::kernel::cd_tray_open(), "sceCdTrayReq(open): opens the tray");
+    check(iop::kernel::cd_tray_req(1) == 1 && disc::tray() == disc::Tray::detecting, "sceCdTrayReq(close): closes it, detecting");
+    check(iop::kernel::cd_tray_req(2) == 1 && disc::tray() == disc::Tray::detecting, "sceCdTrayReq(check): changes nothing");
+    disc::set_tray(disc::Tray::open);  // what loading a state made with the tray open does
+    check(disc::tray() == disc::Tray::open && iop::kernel::cd_disk_type() == 0x00, "set_tray: a state's open tray");
+    disc::set_tray(disc::Tray::closed);
+    check(disc::tray() == disc::Tray::closed && disc::find("B.BIN").has_value(), "set_tray: a state's closed tray");
+    open_image(a, "first.iso");  // closes the second image's file, so the test's file can go
+    check(disc::path() == "first.iso" && disc::find("A.BIN").has_value(), "tray: mounting an image by hand (the tests, the web host) works as before");
+    std::error_code ec;
+    std::filesystem::remove(second, ec);
+}
+
+// ---- real CDVD jobs, save-state streams, and disc operations in recordings ----
+
+constexpr std::uint32_t kEeArgs = 0x1C00000, kEeRecv = 0x1C10000, kEeReadDst = 0x100000, kIopReadDst = 0x10000;
+
+void ee_put32(std::uint32_t at, std::uint32_t value) { std::memcpy(ps2::g_ram + at, &value, sizeof value); }
+std::uint32_t ee_get32(std::uint32_t at) {
+    std::uint32_t value;
+    std::memcpy(&value, ps2::g_ram + at, sizeof value);
+    return value;
+}
+
+void ee_call(std::uint32_t server, std::uint32_t method, std::uint32_t args, std::uint32_t send_size, std::uint32_t recv, std::uint32_t recv_size) {
+    constexpr std::uint32_t kList = 0x1E00000, kPacket = 0x1E00100;
+    std::uint32_t packet[14] = {56, 0, 0x8000000Au, 0, 0, 0, 0, 0, method, send_size, recv, recv_size, 0, server ^ 0xACACACACu};
+    std::memcpy(ps2::g_ram + kPacket, packet, sizeof packet);
+    const std::uint32_t list[8] = {args, 0xDEADBEF0u, send_size, 0, kPacket, 0x0001E000u, sizeof packet, 0};
+    std::memcpy(ps2::g_ram + kList, list, sizeof list);
+    ps2::sif::set_dma(kList, 2);
+}
+
+void tick_drive(int count = 1) {
+    for (int i = 0; i < count; ++i) {
+        disc::tick();
+        iop::kernel::cd_tick();
+    }
+}
+
+std::vector<std::uint8_t> swap_image(bool second) {
+    const std::size_t S = disc::kSector;
+    auto img = image(20, S);
+    const std::size_t at = dots(img, 20 * S, 20, 20);
+    record(img, at, second ? 31 : 30, S, false, second ? "B.BIN;1" : "A.BIN;1");
+    std::memset(img.data() + (second ? 31 : 30) * S, second ? 0x5B : 0xA5, S);
+    return img;
+}
+
+std::map<unsigned, std::uint32_t> cdvd_hle;
+std::uint32_t cdvd_module_base = 0;
+
+std::vector<std::uint8_t> cdvd_import_module() {
+    const std::uint32_t functions[] = {6, 8, 13, 28, 56, 59, 60};
+    std::vector<std::uint8_t> elf(0x1A0);
+    std::memcpy(elf.data(), "\177ELF\1\1\1", 7);
+    put(elf, 16, std::uint16_t{0xFF80});
+    put(elf, 18, std::uint16_t{8});
+    put(elf, 20, 1u);
+    put(elf, 28, 52u);
+    put(elf, 40, std::uint16_t{52});
+    put(elf, 42, std::uint16_t{32});
+    put(elf, 44, std::uint16_t{2});
+    put(elf, 52, 0x70000080u);
+    put(elf, 56, 0x80u);
+    put(elf, 84, 1u);
+    put(elf, 88, 0x100u);
+    put(elf, 100, 0xA0u);
+    put(elf, 104, 0xA0u);
+    put(elf, 0x84, 0x80u);
+    put(elf, 0x8C, 0xA0u);
+    put(elf, 0x100, 0x41E00000u);
+    put(elf, 0x108, 0x101u);
+    std::memcpy(elf.data() + 0x10C, "cdvdman", 7);
+    for (std::size_t i = 0; i < std::size(functions); ++i) {
+        put(elf, 0x114 + 8 * i, 0x03E00008u);
+        put(elf, 0x118 + 8 * i, 0x24000000u | functions[i]);
+    }
+    put(elf, 0x180, 0x03E00008u);
+    return elf;
+}
+
+bool install_cdvd_calls() {
+    iop::reset();
+    cdvd_hle.clear();
+    const std::uint32_t functions[] = {6, 8, 13, 28, 56, 59, 60};
+    const int id = iop::load_module_buffer(cdvd_import_module(), "disc-input-cdvd.irx", "");
+    check(id > 0, "CDVD jobs: the synthetic import module loads");
+    if (id <= 0) return false;
+    const std::uint32_t base = iop::kernel::modules().at(id).base;
+    cdvd_module_base = base;
+    for (std::size_t i = 0; i < std::size(functions); ++i)
+        cdvd_hle[functions[i]] = iop::ram32(base + 0x14 + static_cast<std::uint32_t>(8 * i)) & 0x03FFFFFFu;
+    return true;
+}
+
+std::uint32_t cd_call(unsigned function, std::vector<std::uint32_t> args = {}) {
+    iop::Cpu c{};
+    c.r[29] = 0x1F0000;
+    for (std::size_t i = 0; i < args.size() && i < 4; ++i) c.r[4 + i] = args[i];
+    iop::call_hle(c, cdvd_hle.at(function));
+    return c.r[2];
+}
+
+bool bytes_are(std::uint32_t at, std::uint8_t value, std::size_t size, bool ee) {
+    const std::uint8_t *p = ee ? ps2::g_ram + at : iop::ram_ptr(at);
+    for (std::size_t i = 0; i < size; ++i)
+        if (p[i] != value) return false;
+    return true;
+}
+
+void cdvd_job_tests(const std::filesystem::path &first, const std::filesystem::path &second) {
+    if (!install_cdvd_calls()) return;
+    const std::size_t S = disc::kSector;
+
+    disc::eject();
+    const std::uint32_t start = cdvd_module_base + 0x80;
+    const std::uint32_t disk_ready = cdvd_module_base + 0x24;
+    const std::uint32_t wait_program[] = {
+        0x24040000u,                          // addiu a0, zero, 0 (wait)
+        0x3C080001u, 0x25087000u,            // lui/addiu t0, 0x17000
+        0x0C000000u | (disk_ready >> 2), 0,  // jal disk_ready; nop
+        0xAD020000u,                          // sw v0, 0(t0)
+        0x03E00008u, 0,                      // jr ra; nop
+    };
+    std::memcpy(iop::ram_ptr(start), wait_program, sizeof wait_program);
+    iop::set_ram32(0x17000, 0x12345678u);
+    iop::run(8192);
+    check(iop::ram32(0x17000) == 0x12345678u, "IOP disk-ready: mode 0 blocks the guest thread with no medium");
+    check(disc::insert(first.string()), "IOP disk-ready: a medium is inserted while the guest waits");
+    tick_drive(30);
+    iop::run(4'000'000);
+    check(iop::ram32(0x17000) == 2, "IOP disk-ready: the guest resumes with READY after detection");
+
+    std::memset(iop::ram_ptr(kIopReadDst), 0xCC, S);
+    check(cd_call(6, {30, 1, kIopReadDst, 0}) == 1, "IOP read: accepted while the medium is ready");
+    ee_put32(kEeRecv, 0x12345678u);
+    ee_call(0x80000593u, 0x0C, kEeArgs, 4, kEeRecv, 4);
+    check(ee_get32(kEeRecv) == 0x0A, "EE S command: status during an IOP read on a closed tray is PAUSE, not READ");
+    disc::open_tray();
+    check(iop::kernel::cd_error() == 0x11, "tray error: open without a new read is OPENS");
+    iop::run(4'000'000);
+    check(bytes_are(kIopReadDst, 0xCC, S, false) && cd_call(8) == 0x31 && iop::kernel::cd_error() == 0x31,
+          "IOP read: pending across open writes nothing and reports TRMOPN to IOP and EE");
+    ee_put32(kEeRecv, 0x12345678u);
+    ee_call(0x80000593u, 0x04, kEeArgs, 4, kEeRecv, 4);
+    iop::run(4'000'000);
+    check(ee_get32(kEeRecv) == 0x31, "EE S command: GetError preserves TRMOPN while the tray is open");
+    check(cd_call(6, {30, 1, kIopReadDst, 0}) == 0 && cd_call(8) == 0x11, "IOP read: a new read while open is refused with OPENS");
+    check(iop::kernel::cd_tray_req(1) == 1 && iop::kernel::cd_disk_type() == 0x01 && iop::kernel::cd_error() == 0x13,
+          "tray error: closed but detecting is DETCT and NORDY");
+    tick_drive(6);
+    check(iop::kernel::cd_disk_type() == 0x03, "detection: single-layer DVD reaches DETCTDVDS after six vblanks");
+    tick_drive(24);
+    check(disc::path() == first.string() && disc::find("A.BIN") && iop::kernel::cd_disk_ready() == 2 && iop::kernel::cd_error() == 0,
+          "guest open/close: the same medium returns and the tray error clears");
+
+    disc::eject();
+    check(!disc::is_open() && disc::path().empty() && iop::kernel::cd_disk_type() == 0 && iop::kernel::cd_status() == 0x01,
+          "menu eject: the medium is unmounted, not merely hidden by the open tray");
+    disc::close_tray();
+    tick_drive(30);
+    check(disc::tray() == disc::Tray::closed && iop::kernel::cd_disk_type() == 0 && iop::kernel::cd_status() == 0 &&
+              iop::kernel::cd_disk_ready() == 6,
+          "empty close: a closed tray without a medium is NODISC, stopped and not ready");
+    ee_put32(kEeRecv, 0x12345678u);
+    ee_call(0x80000593u, 0x0C, kEeArgs, 4, kEeRecv, 4);
+    iop::run(4'000'000);
+    check(ee_get32(kEeRecv) == 0, "empty close: the EE status command also reports STOP");
+    check(cd_call(6, {30, 1, kIopReadDst, 0}) == 0 && cd_call(8) == 0x12, "empty close: a new read is refused with NODISC");
+
+    check(disc::insert(second.string()) && cd_call(6, {31, 1, kIopReadDst, 0}) == 0 && cd_call(8) == 0x13,
+          "insert: a new read during detection is refused with NORDY");
+    tick_drive(30);
+    check(disc::insert(first.string()), "replacement read: the first medium mounts again");
+    tick_drive(30);
+    std::memset(iop::ram_ptr(kIopReadDst), 0xCC, S);
+    check(cd_call(6, {30, 1, kIopReadDst, 0}) == 1, "replacement read: the old-medium job starts");
+    disc::eject();
+    check(disc::insert(second.string()), "replacement read: the new medium is inserted before the deadline");
+    iop::run(4'000'000);
+    check(bytes_are(kIopReadDst, 0xCC, S, false) && cd_call(8) == 0x31,
+          "replacement read: the job cannot copy or succeed against the new image");
+    tick_drive(30);
+
+    std::memset(ps2::g_ram + kEeReadDst, 0xCC, S);
+    ee_put32(kEeArgs, 31);
+    ee_put32(kEeArgs + 4, 1);
+    ee_put32(kEeArgs + 8, kEeReadDst);
+    ee_put32(kEeRecv, 0x12345678u);
+    ee_call(0x80000595u, 1, kEeArgs, 0x10, kEeRecv, 4);
+    for (int i = 0; i < 4 && ee_get32(kEeRecv) != 0; ++i) iop::run(8192);
+    check(ee_get32(kEeRecv) == 0, "EE N read: accepted and pending");
+    disc::open_tray();
+    iop::run(4'000'000);
+    check(bytes_are(kEeReadDst, 0xCC, S, true) && iop::kernel::cd_error() == 0x31,
+          "EE N read: pending across open writes nothing and reports TRMOPN");
+
+    ee_put32(kEeRecv, 0x12345678u);
+    ee_call(0x80000595u, 1, kEeArgs, 0x10, kEeRecv, 4);
+    for (int i = 0; i < 4 && ee_get32(kEeRecv) != 0; ++i) iop::run(8192);
+    check(ee_get32(kEeRecv) == 0 && bytes_are(kEeReadDst, 0xCC, S, true) && iop::kernel::cd_error() == 0x11,
+          "EE N read: a new request while open completes immediately without a read");
+    disc::close_tray();
+    tick_drive(30);
+
+    ee_put32(kEeArgs, 31);
+    ee_put32(kEeArgs + 4, 0);
+    ee_put32(kEeArgs + 8, 0);
+    ee_put32(kEeArgs + 12, 1);
+    ee_put32(kEeRecv, 0x12345678u);
+    ee_call(0x80000595u, 9, kEeArgs, 0x10, kEeRecv, 4);
+    iop::run(4'000'000);
+    check(ee_get32(kEeRecv) == 1, "EE stream: start succeeds with a ready medium");
+    ee_put32(kEeArgs + 4, 1);
+    ee_put32(kEeArgs + 8, kEeReadDst);
+    ee_put32(kEeArgs + 12, 2);
+    ee_put32(kEeRecv, 0x12345678u);
+    ee_call(0x80000595u, 9, kEeArgs, 0x10, kEeRecv, 4);
+    for (int i = 0; i < 4 && ee_get32(kEeRecv) != 0; ++i) iop::run(8192);
+    disc::open_tray();
+    iop::run(4'000'000);
+    check(ee_get32(kEeRecv) == 0 && bytes_are(kEeReadDst, 0xCC, S, true) && iop::kernel::cd_error() == 0x31,
+          "EE stream: an interrupted read returns zero and writes nothing");
+    ee_put32(kEeArgs + 12, 6);
+    ee_put32(kEeRecv, 0x12345678u);
+    ee_call(0x80000595u, 9, kEeArgs, 0x10, kEeRecv, 4);
+    iop::run(4'000'000);
+    check(ee_get32(kEeRecv) == 0, "EE stream: status is empty while the tray is open");
+    disc::close_tray();
+    tick_drive(30);
+
+    disc::eject();
+    ee_put32(kEeArgs, 0);
+    ee_put32(kEeRecv, 0x12345678u);
+    ee_call(0x8000059Au, 0, kEeArgs, 4, kEeRecv, 4);
+    iop::run(8192);
+    check(ee_get32(kEeRecv) == 0x12345678u, "disk-ready RPC: mode 0 waits instead of returning NOTREADY");
+    check(disc::insert(second.string()), "disk-ready RPC: a medium is inserted while mode 0 waits");
+    tick_drive(30);
+    iop::run(4'000'000);
+    check(ee_get32(kEeRecv) == 2, "disk-ready RPC: the waiting call completes ready after detection");
+    disc::open_tray();
+    ee_put32(kEeArgs, 1);
+    ee_put32(kEeRecv, 0x12345678u);
+    ee_call(0x8000059Au, 0, kEeArgs, 4, kEeRecv, 4);
+    iop::run(4'000'000);
+    check(ee_get32(kEeRecv) == 6, "disk-ready RPC: mode 1 polls and returns NOTREADY");
+
+    check(cd_call(56, {8, 2, 0x18000}) == 1, "IOP stream: initialization succeeds");
+    check(cd_call(59, {31, 0}) == 0 && cd_call(8) == 0x11 && cd_call(60) == 0,
+          "IOP stream: start fails and status is empty while open");
+    disc::close_tray();
+    tick_drive(30);
+    check(cd_call(59, {31, 0}) == 1 && cd_call(60) == 8, "IOP stream: start/status work again when ready");
+    disc::open_tray();
+    check(cd_call(60) == 0, "IOP stream: an already active stream reports no buffered sectors while open");
+    disc::close_tray();
+    tick_drive(30);
+}
+
+void state_replay_tests(const std::filesystem::path &first, const std::filesystem::path &second, const std::vector<std::uint8_t> &a) {
+    iop::reset();
+    const ps2::Options old_options = ps2::g_options;
+    ps2::g_options.disc_path = first.string();
+    ps2::g_options.disc2_path = second.string();
+
+    check(disc::insert(first.string()), "v11 state: the first image mounts");
+    tick_drive(7);
+    const std::uint32_t saved_generation = disc::generation();
+    ps2::state::Writer saved;
+    saved.set_version(11);
+    iop::kernel::cdvd_state(saved);
+    check(disc::insert(second.string()), "v11 state: another image can be mounted before loading");
+    tick_drive(30);
+    ps2::state::Reader loaded(saved.out.data(), saved.out.size());
+    loaded.set_version(11);
+    iop::kernel::cdvd_state(loaded);
+    check(disc::path() == first.string() && disc::tray() == disc::Tray::detecting && disc::detect_left() == 23 &&
+              disc::generation() == saved_generation,
+          "v11 state: path, detecting tray, remaining countdown and generation round trip");
+    tick_drive(22);
+    check(disc::tray() == disc::Tray::detecting, "v11 state: the restored countdown does not restart");
+    tick_drive();
+    check(disc::tray() == disc::Tray::closed && disc::find("A.BIN") && iop::kernel::cd_error() == 0,
+          "v11 state: the first image becomes ready on the restored final tick");
+
+    ps2::quick::change_disc_at(500);
+    ps2::state::Writer pending;
+    pending.set_version(11);
+    ps2::quick::disc_state_at(pending, 500);
+    ps2::quick::change_disc_at(510);  // cancel the timer by inserting now
+    ps2::state::Reader restore_pending(pending.out.data(), pending.out.size());
+    restore_pending.set_version(11);
+    ps2::quick::disc_state_at(restore_pending, 500);
+    ps2::state::Writer pending_again;
+    pending_again.set_version(11);
+    ps2::quick::disc_state_at(pending_again, 500);
+    check(pending_again.out == pending.out, "v11 state: pending insert path and frames-left round trip exactly");
+    ps2::quick::change_disc_at(510);
+    tick_drive(30);
+
+    open_image(a, "ps2-state-image-that-does-not-exist.iso");
+    ps2::state::Writer missing;
+    missing.set_version(11);
+    iop::kernel::cdvd_state(missing);
+    check(disc::insert(second.string()), "failed state open: a known-good current image mounts");
+    tick_drive(30);
+    bool threw = false;
+    try {
+        ps2::state::Reader failed(missing.out.data(), missing.out.size());
+        failed.set_version(11);
+        iop::kernel::cdvd_state(failed);
+    } catch (const std::runtime_error &) {
+        threw = true;
+    }
+    check(threw && disc::path() == second.string() && disc::tray() == disc::Tray::closed && disc::is_open(),
+          "failed state open: load fails and keeps the current image and tray");
+    auto invalid_bytes = missing.out;
+    invalid_bytes[invalid_bytes.size() - 9] = 0xFF;  // tray byte; detection countdown and generation follow it
+    threw = false;
+    try {
+        ps2::state::Reader invalid(invalid_bytes.data(), invalid_bytes.size());
+        invalid.set_version(11);
+        iop::kernel::cdvd_state(invalid);
+    } catch (const std::runtime_error &) {
+        threw = true;
+    }
+    check(threw && disc::path() == second.string() && disc::tray() == disc::Tray::closed,
+          "v11 state: an out-of-range tray byte is rejected before mounting");
+
+    ps2::state::Writer old;
+    old.set_version(10);
+    iop::kernel::cdvd_state(old);
+    ps2::state::Reader old_loaded(old.out.data(), old.out.size());
+    old_loaded.set_version(10);
+    iop::kernel::cdvd_state(old_loaded);
+    check(disc::path() == first.string() && disc::tray() == disc::Tray::closed && disc::find("A.BIN"),
+          "v10 state: loading remounts the boot disc_path instead of keeping Disc 2");
+
+    const std::filesystem::path recording = std::filesystem::temp_directory_path() / "ps2-disc-swap-test.inputs";
+    check(disc::insert(first.string()), "recording: the initial image mounts");
+    tick_drive(30);
+    ps2::g_options.record_path = recording.string();
+    ps2::record_begin_run();
+    ps2::quick::change_disc_at(100);
+    ps2::quick::change_disc_at(110);
+    ps2::quick::change_disc_at(120);
+    disc::open_tray();
+    ps2::quick::change_disc_at(130);
+    ps2::quick::record_stop();
+    std::ifstream in(recording);
+    const std::string text{std::istreambuf_iterator<char>(in), {}};
+    in.close();
+    check(text.find("swap 100\n") != std::string::npos && text.find("insert 110 2\n") != std::string::npos &&
+              text.find("insert 120 1\n") != std::string::npos && text.find("insert 130 2\n") != std::string::npos,
+          "recording: delayed and immediate inserts are all explicit with their image selection");
+    check(text.find("swap 120\n") == std::string::npos && text.find("swap 130\n") == std::string::npos,
+          "recording: insert-only actions do not invent extra ejects");
+    {
+        std::ofstream append(recording, std::ios::app);
+        append << "p1 100 0000 128 128 128 128 255 255 1\n";  // replay_begin requires at least one pad sample
+    }
+    check(disc::insert(first.string()), "replay: the initial image mounts");
+    tick_drive(30);
+    ps2::g_options.record_path.clear();
+    ps2::g_options.replay_path = recording.string();
+    check(ps2::replay_begin(), "replay: the recorded swap/insert lines parse");
+    ps2::quick::replay_disc_at(100);
+    check(disc::tray() == disc::Tray::open && !disc::is_open(), "replay: swap performs the recorded menu eject");
+    ps2::quick::replay_disc_at(110);
+    ps2::state::Writer no_timer;
+    no_timer.set_version(11);
+    ps2::quick::disc_state_at(no_timer, 110);
+    std::uint64_t timer_left = 1;
+    std::memcpy(&timer_left, no_timer.out.data() + 8, sizeof timer_left);
+    check(disc::path() == second.string() && disc::tray() == disc::Tray::detecting && timer_left == 0,
+          "replay: insert mounts Disc 2 directly without a duplicate implicit timer");
+    ps2::quick::replay_disc_at(120);
+    check(disc::path() == first.string() && disc::tray() == disc::Tray::detecting, "replay: insert 1 selects the boot image");
+    ps2::quick::replay_disc_at(130);
+    check(disc::path() == second.string() && disc::tray() == disc::Tray::detecting, "replay: a game-open insert is not lost");
+    tick_drive(30);
+
+    ps2::g_options = old_options;
+    open_image(a, "state-test-cleanup.iso");
+    std::error_code ec;
+    std::filesystem::remove(recording, ec);
+}
+
+void disc_swap_regression_tests() {
+    const auto a = swap_image(false), b = swap_image(true);
+    const auto first = std::filesystem::temp_directory_path() / "ps2-disc-swap-test-first.iso";
+    const auto second = std::filesystem::temp_directory_path() / "ps2-disc-swap-test-second.iso";
+    { std::ofstream(first, std::ios::binary).write(reinterpret_cast<const char *>(a.data()), static_cast<std::streamsize>(a.size())); }
+    { std::ofstream(second, std::ios::binary).write(reinterpret_cast<const char *>(b.data()), static_cast<std::streamsize>(b.size())); }
+    cdvd_job_tests(first, second);
+    state_replay_tests(first, second, a);
+    open_image(a, "swap-test-cleanup.iso");
+    std::error_code ec;
+    std::filesystem::remove(first, ec);
+    std::filesystem::remove(second, ec);
+}
+
 }
 
 int main() {
     disc_tests();
+    tray_tests();
+    disc_swap_regression_tests();
     disc_folder_tests();
     disc_bundle_tests();
     irx_tests();

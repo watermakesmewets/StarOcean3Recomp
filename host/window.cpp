@@ -1,7 +1,13 @@
 #include "window.hpp"
+#ifdef PS2_PROFILE
+#include "profile.hpp"
+#endif
 #include "big_stack_thread.hpp"
+#include "so3_voice.hpp"
+#include "so3_cheats.hpp"
 #include "stick_map.hpp"
 
+#include "ps2/memory.hpp"
 #include "ps2/system.hpp"
 
 #ifdef _WIN32
@@ -34,6 +40,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -47,6 +54,8 @@
 
 #include "keymap.hpp"
 #include "quickmenu.hpp"
+#include "so3_quests.hpp"
+#include "storyguide.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/hitch.hpp"
 #include "ps2/os.hpp"
@@ -136,6 +145,7 @@ Uint32 g_notice_until = 0;
 // the message (1 saved, 2 loaded, 3 report written, 4 trouble). PS2_NO_BEEP=1 turns it off.
 std::atomic<int> g_beep_request{0};
 bool g_beep_on = true;
+std::atomic<std::uint16_t> g_pad0_buttons{0};
 
 // The quick menu (F1, the extra menu key of keys.ini (none by default), hold Select then press Start or the Guide button on a controller;
 // host/quickmenu.cpp). While it is open the
@@ -144,7 +154,8 @@ bool g_beep_on = true;
 // nothing until its buttons are all let go (the Enter or Cross that chose "Resume" must not reach the game).
 quickmenu::Menu g_menu;
 std::atomic<bool> g_menu_hold{false};
-std::string g_key_note;  // the keys page's message line: what the last change did
+std::string g_key_note;
+int g_quest_tab = 0;  // the keys page's message line: what the last change did
 bool g_menu_redraw = false;  // show the picture again: the panel changed while the game sends none
 quickmenu::Picture g_menu_picture;
 SDL_Texture *g_menu_texture = nullptr;  // the panel for the SDL renderer (PS2_SDL_RENDERER=1)
@@ -152,6 +163,17 @@ int g_menu_texture_w = 0, g_menu_texture_h = 0;
 Uint32 g_menu_opened_ticks = 0;
 bool g_block_input[2] = {};
 int g_stick_step[2] = {};  // the left stick moving the highlight: -1 up, 1 down, 0 near the middle
+// Holding Up or Down on the D-pad (or the stick) keeps the highlight moving, like a held arrow key: the first repeat after
+// kHoldFirstMs, then one every kHoldNextMs, faster after a few lines. SDL repeats keys, not controller buttons, so poll() does it.
+struct MenuHold {
+    int dir = 0;              // -1 up, 1 down, 0 nothing held
+    SDL_JoystickID pad = -1;  // the controller that holds it
+    bool stick = false;       // the left stick, not the D-pad
+    Uint32 next = 0;          // when the next step is due (SDL ticks)
+    int steps = 0;            // repeats so far
+};
+MenuHold g_hold;
+constexpr Uint32 kHoldFirstMs = 350, kHoldNextMs = 90, kHoldFastMs = 50;
 // The inner resolution (PS2_SCALE): the one of this run, and the one keys.ini holds for the next start (the menu changes that one).
 int g_scale_now = 1, g_scale_next = 1;
 bool g_scale_locked = false;  // PS2_SCALE was set before the start: keys.ini does not count
@@ -163,6 +185,10 @@ bool g_note_wanted = false;  // a save or load was asked by the menu: the next m
 std::string g_note_text;  // not empty while the note is up
 Uint32 g_note_until = 0;
 bool g_overlay_on = false;  // g_menu_picture is laid over the game's picture (the menu, or the note)
+std::vector<std::string> g_heads_lines;  // the story heads-up panel while it is up (a new step began)
+Uint32 g_heads_until = 0, g_heads_polled = 0;
+bool g_guide_open = false;  // the story guide (End key) is shown; the game keeps running
+Uint32 g_guide_painted = 0;  // when the guide was last redrawn (it follows the story counter about twice a second)
 std::uint64_t g_script_extra = 0;  // the pad script's clock goes on while the menu is open (the game's frames stand still)
 
 void refresh_title() {
@@ -505,7 +531,7 @@ void load_keys() {
         std::fclose(f);
         have = true;
     } else if (std::FILE *out = ps2::os::open(g_keys_path, "w")) {
-        const std::string defaults = keymap::default_file_text();
+        const std::string defaults = g_look == keymap::kDefaultLook ? keymap::default_file_text() : keymap::with_look(keymap::default_file_text(), g_look);
         std::fwrite(defaults.data(), 1, defaults.size(), out);
         std::fclose(out);
         std::fprintf(stderr, "[keys] wrote %s with the default keys\n", g_keys_path.c_str());
@@ -697,6 +723,11 @@ void mouse_stick_value(std::uint8_t &x, std::uint8_t &y) {
 }
 
 // the keyboard and the mouse as the first controller
+// The light-Circle key is held (keys.ini 'circle_light'): Circle goes to the game with about a third of full pressure. Pressure-sensitive
+// games tell that from a hard press (Star Ocean 3's flute tunes in the Barr Mountains: tap/hold, light/hard); keys always press hard.
+bool g_light_circle = false;
+constexpr std::uint8_t kLightPressure = 0x50;
+
 void read_keyboard(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, std::uint8_t &rx, std::uint8_t &ry) {
     static const std::uint16_t kDpad[] = {kUp, kDown, kLeft, kRight};
     const Uint8 *keys = SDL_GetKeyboardState(nullptr);
@@ -734,6 +765,9 @@ void read_keyboard(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, s
     for (const auto &b : kButtons)
         if (any(b.action)) pressed |= b.mask;
     if (any(keymap::Rage)) pressed |= kL3 | kR3;
+    // Circle pressed lightly: the button is down with a low pressure (poll_port sends it), unless a normal Circle key is down too
+    g_light_circle = any(keymap::LightCircle) && !(pressed & kCircle);
+    if (g_light_circle) pressed |= kCircle;
     // two opposite keys together cancel each other
     const int ldx = (any(keymap::LeftRight) ? 1 : 0) - (any(keymap::LeftLeft) ? 1 : 0);
     const int ldy = (any(keymap::LeftDown) ? 1 : 0) - (any(keymap::LeftUp) ? 1 : 0);
@@ -770,8 +804,13 @@ void poll_port(int port) {
     std::uint16_t pressed = 0;
     std::uint8_t l2 = 0xFF, r2 = 0xFF;
     std::uint8_t lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80;
-    if (port == 0) read_keyboard(pressed, lx, ly, rx, ry);
+    bool light_circle = false;
+    if (port == 0) {
+        read_keyboard(pressed, lx, ly, rx, ry);
+        light_circle = g_light_circle;
+    }
     if (pad) {
+        if (light_circle && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_B)) light_circle = false;  // a real Circle press is a hard one
         for (const PadBinding &b : kPadButtons)
             if (b.button != SDL_CONTROLLER_BUTTON_BACK && SDL_GameControllerGetButton(pad, b.button)) pressed |= b.mask;
         // Select, then Start opens the quick menu, and the game must get neither. So the game gets this Select late: once it has been
@@ -810,14 +849,17 @@ void poll_port(int port) {
         pressed = 0;
         lx = ly = rx = ry = 0x80;
         l2 = r2 = 0xFF;
+        light_circle = false;
     } else {
         rumble(port);  // while the game waits its rumble is not sent again, so it stops after 200 ms
     }
     static std::uint64_t last[2] = {~0ull, ~0ull};
+    static bool last_light[2] = {};
     const std::uint64_t state = pressed | (static_cast<std::uint64_t>(rx) << 16) | (static_cast<std::uint64_t>(ry) << 24) | (static_cast<std::uint64_t>(lx) << 32) |
                                 (static_cast<std::uint64_t>(ly) << 40) | (static_cast<std::uint64_t>(l2) << 48) | (static_cast<std::uint64_t>(r2) << 56);
-    if (state == last[port]) return;
+    if (state == last[port] && light_circle == last_light[port]) return;
     last[port] = state;
+    last_light[port] = light_circle;
     if (g_pad_log) {
         static const char *const kNames[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left",
                                                "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
@@ -830,6 +872,8 @@ void poll_port(int port) {
     }
     ps2::set_pad_pressure(8, l2, port);
     ps2::set_pad_pressure(9, r2, port);
+    ps2::set_pad_pressure(13, light_circle ? kLightPressure : 0xFF, port);  // 13: Circle's bit, as above
+    if (port == 0) g_pad0_buttons.store(pressed, std::memory_order_relaxed);
     ps2::set_pad_buttons(pressed, port);
     ps2::set_pad_axis(0, rx, port);
     ps2::set_pad_axis(1, ry, port);
@@ -889,7 +933,7 @@ void window_pixels(int &w, int &h) {
 // Makes the panel (the menu, or the note after it) for the window's size and hands it to the one who draws (or takes it away).
 void menu_paint(bool show_again = true) {
     if (show_again) g_menu_redraw = true;
-    g_overlay_on = g_menu.is_open() || !g_note_text.empty();
+    g_overlay_on = g_menu.is_open() || !g_note_text.empty() || g_guide_open || !g_heads_lines.empty();
     if (!g_overlay_on) {
 #ifdef PS2_GPU
         if (g_gpu_present) ps2::gs::gpu::set_overlay(nullptr, 0, 0, 0, 0);
@@ -902,6 +946,7 @@ void menu_paint(bool show_again = true) {
         g_scale_now = g_scale_next = static_cast<int>(ps2::video_scale());
         quickmenu::Values v;
         v.look = keymap::look_name(g_look);
+        v.disc = ps2::g_options.disc2_path.empty() ? "Change disc (no second disc: --disc2)" : "Change disc";
         v.scale_now = g_scale_now;
         v.scale_next = g_scale_next;
         v.scale_locked = false;
@@ -912,10 +957,34 @@ void menu_paint(bool show_again = true) {
         if (g_menu.on_keys_page()) {
             for (int a = 0; a < keymap::kChangeableCount; ++a) v.key_rows.push_back({keymap::action_label(a), keymap::keys_text(g_keys, a)});
             v.key_note = g_key_note;
+        } else if (g_menu.on_cheats_page()) {
+            v.fol_text = ps2::so3_cheats::fol_label(ps2::g_ram);
+            v.inf_hp_mp = ps2::so3_cheats::infinite_hp_mp();
+            v.inf_fury = ps2::so3_cheats::infinite_fury();
+            v.fury_99 = ps2::so3_cheats::fury_99();
+            v.max_bonus_gauge = ps2::so3_cheats::max_bonus_gauge();
+            v.fol_lock = ps2::so3_cheats::fol_lock();
+            v.bonus_on_battle = ps2::so3_cheats::bonus_on_battle();
+            for (int k = 0; k < ps2::so3_cheats::kCodeCheatCount && k < 5; ++k) v.code_cheats[k] = ps2::so3_cheats::code_cheat(k);
+            v.cheat_note = g_key_note;
+        } else if (g_menu.on_quests_page()) {
+            const ps2::so3_quests::TabView tv = ps2::so3_quests::view(g_quest_tab);
+            v.quest_tab = g_quest_tab;
+            v.quest_header = tv.header;
+            v.quest_note = g_key_note;
+            v.quest_rows.reserve(tv.rows.size());
+            for (const auto &r : tv.rows) {
+                v.quest_rows.push_back({r.title, r.where, r.objective, r.extra, r.tip, r.done, r.current, r.guide, r.boss_tips, r.missables, r.treasure, r.pas});
+            }
         }
         g_menu.draw(w, h, v, g_menu_picture);
-    } else {
+    } else if (!g_note_text.empty()) {
         quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture);
+    } else if (!g_heads_lines.empty() && !g_guide_open) {
+        quickmenu::Menu::draw_lines(w, h, g_heads_lines, g_menu_picture);
+    } else {
+        quickmenu::Menu::draw_lines(w, h, storyguide::lines(), g_menu_picture);
+        g_guide_painted = SDL_GetTicks();
     }
     const quickmenu::Picture &p = g_menu_picture;
 #ifdef PS2_GPU
@@ -1083,6 +1152,11 @@ void menu_command(quickmenu::Command c, int step) {
         g_note_wanted = true;
         ps2::quick_request(ps2::QuickKey::load);
         return;
+    case Command::disc:  // opens the tray; the other disc goes in a second later (or at once with a second choice)
+        close_menu("Change disc");
+        g_note_wanted = true;
+        ps2::quick_request(ps2::QuickKey::disc);
+        return;
     case Command::look: cycle_look(step); break;
     case Command::scale:
         g_scale_now = g_scale_next = (static_cast<int>(ps2::video_scale()) - 1 + step + 4) % 4 + 1;
@@ -1105,6 +1179,128 @@ void menu_command(quickmenu::Command c, int step) {
         break;
     case Command::fullscreen: toggle_fullscreen(); break;
     case Command::change_keys: g_key_note.clear(); break;  // (the menu has switched to its keys page)
+    case Command::cheats: g_key_note.clear(); break;       // (the menu has switched to its cheats page)
+    case Command::quests: {
+        g_key_note.clear();
+        const ps2::so3_quests::TabView tv = ps2::so3_quests::view(g_quest_tab);
+        g_menu.set_quest_rows(static_cast<int>(tv.rows.size()), tv.current_index >= 0 ? tv.current_index : 0);
+        break;
+    }
+    case Command::quest_tab: {
+        g_key_note.clear();
+        const int ntabs = ps2::so3_quests::tab_count();
+        g_quest_tab = (g_quest_tab + step % ntabs + ntabs) % ntabs;
+        const ps2::so3_quests::TabView tv = ps2::so3_quests::view(g_quest_tab);
+        g_menu.set_quest_rows(static_cast<int>(tv.rows.size()), tv.current_index >= 0 ? tv.current_index : 0);
+        break;
+    }
+    case Command::quest_toggle: {
+        g_key_note = ps2::so3_quests::toggle(g_quest_tab, g_menu.quest_row());
+        break;
+    }
+    case Command::cheat_fol_100k:
+        g_key_note = ps2::so3_cheats::add_fol(ps2::g_ram, 100000u);
+        std::fprintf(stderr, "[cheats] %s\n", g_key_note.c_str());
+        break;
+    case Command::cheat_fol_1m:
+        g_key_note = ps2::so3_cheats::add_fol(ps2::g_ram, 1000000u);
+        std::fprintf(stderr, "[cheats] %s\n", g_key_note.c_str());
+        break;
+    case Command::cheat_fol_max:
+        g_key_note = ps2::so3_cheats::max_fol(ps2::g_ram);
+        std::fprintf(stderr, "[cheats] %s\n", g_key_note.c_str());
+        break;
+    case Command::cheat_refill_hp_mp:
+        g_key_note = ps2::so3_cheats::refill_party_hp_mp(ps2::g_ram);
+        std::fprintf(stderr, "[cheats] %s\n", g_key_note.c_str());
+        break;
+    case Command::cheat_exp_100k:
+        g_key_note = ps2::so3_cheats::add_party_exp(ps2::g_ram, 100000u);
+        std::fprintf(stderr, "[cheats] %s\n", g_key_note.c_str());
+        break;
+    case Command::cheat_max_sp:
+        g_key_note = ps2::so3_cheats::max_party_sp(ps2::g_ram);
+        std::fprintf(stderr, "[cheats] %s\n", g_key_note.c_str());
+        break;
+    case Command::cheat_boost_items:
+        g_key_note = ps2::so3_cheats::boost_owned_items(ps2::g_ram);
+        std::fprintf(stderr, "[cheats] %s\n", g_key_note.c_str());
+        break;
+    case Command::cheat_inf_hp_mp: {
+        const bool next = !ps2::so3_cheats::infinite_hp_mp();
+        ps2::so3_cheats::set_infinite_hp_mp(next);
+        if (next) ps2::so3_cheats::tick(ps2::g_ram);
+        g_key_note = std::string("Infinite HP & MP: ") + (next ? "ON" : "OFF");
+        std::fprintf(stderr, "[cheats] %s\n", g_key_note.c_str());
+        break;
+    }
+    case Command::cheat_inf_fury: {
+        const bool next = !ps2::so3_cheats::infinite_fury();
+        ps2::so3_cheats::set_infinite_fury(next);
+        if (next) ps2::so3_cheats::tick(ps2::g_ram);
+        g_key_note = std::string("Infinite Fury (100%): ") + (next ? "ON" : "OFF");
+        std::fprintf(stderr, "[cheats] %s\n", g_key_note.c_str());
+        break;
+    }
+    case Command::cheat_fury_99: {
+        const bool next = !ps2::so3_cheats::fury_99();
+        ps2::so3_cheats::set_fury_99(next);
+        if (next) ps2::so3_cheats::tick(ps2::g_ram);
+        g_key_note = std::string("Fury stays at 99% (no 100% guard): ") + (next ? "ON" : "OFF");
+        std::fprintf(stderr, "[cheats] %s\n", g_key_note.c_str());
+        break;
+    }
+    case Command::cheat_max_bonus_gauge: {
+        const bool next = !ps2::so3_cheats::max_bonus_gauge();
+        ps2::so3_cheats::set_max_bonus_gauge(next);
+        if (next) ps2::so3_cheats::tick(ps2::g_ram);
+        g_key_note = std::string("Max Bonus Battle Gauge: ") + (next ? "ON" : "OFF");
+        std::fprintf(stderr, "[cheats] %s\n", g_key_note.c_str());
+        break;
+    }
+    case Command::cheat_max_hp_mp:
+        g_key_note = ps2::so3_cheats::max_party_hp_mp(ps2::g_ram);
+        std::fprintf(stderr, "[cheats] %s\n", g_key_note.c_str());
+        break;
+    case Command::cheat_max_level:
+        g_key_note = ps2::so3_cheats::max_party_level(ps2::g_ram);
+        std::fprintf(stderr, "[cheats] %s\n", g_key_note.c_str());
+        break;
+    case Command::cheat_max_cp:
+        g_key_note = ps2::so3_cheats::max_party_cp(ps2::g_ram);
+        std::fprintf(stderr, "[cheats] %s\n", g_key_note.c_str());
+        break;
+    case Command::cheat_trophies:
+        g_key_note = ps2::so3_cheats::unlock_all_trophies(ps2::g_ram);
+        std::fprintf(stderr, "[cheats] %s\n", g_key_note.c_str());
+        break;
+    case Command::cheat_give_items:
+        g_key_note = ps2::so3_cheats::give_all_items(ps2::g_ram);
+        std::fprintf(stderr, "[cheats] %s\n", g_key_note.c_str());
+        break;
+    case Command::cheat_fol_lock: {
+        const bool next = !ps2::so3_cheats::fol_lock();
+        ps2::so3_cheats::set_fol_lock(next);
+        if (next) ps2::so3_cheats::tick(ps2::g_ram);
+        g_key_note = next ? "FOL locked at 99,999,999." : "FOL lock off.";
+        break;
+    }
+    case Command::cheat_bonus_on_battle: {
+        const bool next = !ps2::so3_cheats::bonus_on_battle();
+        ps2::so3_cheats::set_bonus_on_battle(next);
+        g_key_note = next ? "The Bonus Gauge fills at the start of every battle." : "Bonus Gauge refill off.";
+        break;
+    }
+    case Command::cheat_code_0: case Command::cheat_code_1: case Command::cheat_code_2: case Command::cheat_code_3: case Command::cheat_code_4: {
+        static const char *const kOn[] = {"Save anywhere: open the menu and save on any map.", "Enemies start every battle with 1 HP.",
+                                          "Every shop item costs 1 FOL (you need FOL for the full price).", "Every member gets the full EXP of a battle.",
+                                          "Items are not used up in battle."};
+        const int k = static_cast<int>(c) - static_cast<int>(Command::cheat_code_0);
+        const bool next = !ps2::so3_cheats::code_cheat(k);
+        ps2::so3_cheats::set_code_cheat(k, next);
+        g_key_note = next ? kOn[k] : "Turned off (the game's own code is put back).";
+        break;
+    }
     case Command::key_edit: g_key_note.clear(); break;     // (the highlighted line waits for a key now)
     case Command::key_defaults: {
         std::vector<int> changed;
@@ -1133,6 +1329,22 @@ bool is_help_key(SDL_Scancode k) {
     return std::find(keys.begin(), keys.end(), static_cast<int>(k)) != keys.end();
 }
 
+// Page Down opens the quick menu straight on its Cheats page (Star Ocean 3 only, and only while keys.ini gives Page Down to no button)
+bool is_cheats_key(SDL_Scancode k) {
+    if (k != SDL_SCANCODE_PAGEDOWN || !ps2::so3_cheats::enabled()) return false;
+    for (const std::vector<int> &keys : g_keys.inputs)
+        if (std::find(keys.begin(), keys.end(), static_cast<int>(k)) != keys.end()) return false;
+    return true;
+}
+
+// Page Up opens the quick menu straight on its Quests page (Star Ocean 3 only, and only while keys.ini gives Page Up to no button)
+bool is_quests_key(SDL_Scancode k) {
+    if (k != SDL_SCANCODE_PAGEUP || !ps2::so3_quests::enabled()) return false;
+    for (const std::vector<int> &keys : g_keys.inputs)
+        if (std::find(keys.begin(), keys.end(), static_cast<int>(k)) != keys.end()) return false;
+    return true;
+}
+
 bool is_menu_key(SDL_Scancode k) {
     const std::vector<int> &keys = g_keys.inputs[keymap::Menu];
     return k == SDL_SCANCODE_F1 || std::find(keys.begin(), keys.end(), static_cast<int>(k)) != keys.end();
@@ -1151,6 +1363,21 @@ bool menu_pointer_select() {
 bool menu_event(const SDL_Event &e) {
     using quickmenu::Command;
     if (!g_menu.is_open()) {
+        if (e.type == SDL_KEYDOWN && !e.key.repeat && is_cheats_key(e.key.keysym.scancode)) {
+            open_menu("Page Down (cheats)");
+            g_menu.open_cheats();
+            menu_paint();
+            return true;
+        }
+        if (e.type == SDL_KEYDOWN && !e.key.repeat && is_quests_key(e.key.keysym.scancode)) {
+            open_menu("Page Up (quests)");
+            const ps2::so3_quests::TabView tv = ps2::so3_quests::view(g_quest_tab);
+            g_menu.open_quests(tv.current_index >= 0 ? tv.current_index : 0);
+            g_menu.set_quest_rows(static_cast<int>(tv.rows.size()), tv.current_index >= 0 ? tv.current_index : 0);
+            g_key_note.clear();
+            menu_paint();
+            return true;
+        }
         if (e.type == SDL_KEYDOWN && !e.key.repeat && is_menu_key(e.key.keysym.scancode)) {
             open_menu((std::string("key ") + SDL_GetScancodeName(e.key.keysym.scancode)).c_str());
             return true;
@@ -1160,6 +1387,41 @@ bool menu_event(const SDL_Event &e) {
             const int b = e.cbutton.button;
             const bool both = pad && ((b == SDL_CONTROLLER_BUTTON_START && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK)) ||
                                       (b == SDL_CONTROLLER_BUTTON_BACK && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START)));
+            // A program playing through the control port (--control / PS2_CONTROL_PORT) owns the game: a controller left on the desk
+            // (a Guide button held down, Steam or the Game Bar holding it) must not open the menu and stop the run at frame 0.
+            static const bool driven = ps2::g_options.control_port > 0 || !ps2::os::env("PS2_CONTROL_PORT").empty();
+            if ((b == SDL_CONTROLLER_BUTTON_GUIDE || both) && driven) {
+                static bool told = false;
+                if (!told) {
+                    told = true;
+                    std::fprintf(stderr, "[menu] the controller's %s is pressed, but a program plays through the control port: no menu\n",
+                                 b == SDL_CONTROLLER_BUTTON_GUIDE ? "Guide button" : "Select + Start");
+                }
+                return true;
+            }
+            // Select + R1 (in either order): straight to the Cheats page (Star Ocean 3 only), like Page Down
+            const bool cheats = pad && ps2::so3_cheats::enabled() &&
+                                ((b == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK)) ||
+                                 (b == SDL_CONTROLLER_BUTTON_BACK && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)));
+            if (cheats && !driven) {
+                open_menu("Select + R1 on the controller (cheats)");
+                g_menu.open_cheats();
+                menu_paint();
+                return true;
+            }
+            // Select + L1 (in either order): straight to the Quests page (Star Ocean 3 only), like Page Up
+            const bool quests = pad && ps2::so3_quests::enabled() &&
+                                ((b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK)) ||
+                                 (b == SDL_CONTROLLER_BUTTON_BACK && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_LEFTSHOULDER)));
+            if (quests && !driven) {
+                open_menu("Select + L1 on the controller (quests)");
+                const ps2::so3_quests::TabView tv = ps2::so3_quests::view(g_quest_tab);
+                g_menu.open_quests(tv.current_index >= 0 ? tv.current_index : 0);
+                g_menu.set_quest_rows(static_cast<int>(tv.rows.size()), tv.current_index >= 0 ? tv.current_index : 0);
+                g_key_note.clear();
+                menu_paint();
+                return true;
+            }
             if (b == SDL_CONTROLLER_BUTTON_GUIDE || both) {
                 open_menu(b == SDL_CONTROLLER_BUTTON_GUIDE ? "the controller's Guide button" : "Select + Start on the controller");
                 return true;
@@ -1181,7 +1443,7 @@ bool menu_event(const SDL_Event &e) {
     switch (e.type) {
     case SDL_KEYDOWN: {
         const SDL_Scancode k = e.key.keysym.scancode;
-        if (!e.key.repeat && is_menu_key(k)) {
+        if (!e.key.repeat && (is_menu_key(k) || (is_cheats_key(k) && g_menu.on_cheats_page()) || (is_quests_key(k) && g_menu.on_quests_page()))) {
             close_menu("its key");
             return true;
         }
@@ -1190,6 +1452,14 @@ bool menu_event(const SDL_Event &e) {
         case SDL_SCANCODE_DOWN: case SDL_SCANCODE_S: move(1); break;
         case SDL_SCANCODE_LEFT: case SDL_SCANCODE_A: side(-1); break;
         case SDL_SCANCODE_RIGHT: case SDL_SCANCODE_D: side(1); break;
+        case SDL_SCANCODE_Q: case SDL_SCANCODE_E: case SDL_SCANCODE_LEFTBRACKET: case SDL_SCANCODE_RIGHTBRACKET:
+            if (g_menu.on_quests_page()) {  // the Quests page's detail card scrolls
+                const bool down = k == SDL_SCANCODE_E || k == SDL_SCANCODE_RIGHTBRACKET;
+                if (g_menu.scroll_detail(down ? 3 : -3)) menu_paint();
+            } else if (!e.key.repeat && is_help_key(k)) {
+                menu_command(Command::keys, 1);
+            }
+            break;
         case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE:
             if (!e.key.repeat) menu_command(g_menu.choose(), 1);
             break;
@@ -1216,25 +1486,57 @@ bool menu_event(const SDL_Event &e) {
     case SDL_KEYUP: return true;
     case SDL_CONTROLLERBUTTONDOWN:
         switch (e.cbutton.button) {
-        case SDL_CONTROLLER_BUTTON_DPAD_UP: move(-1); break;
-        case SDL_CONTROLLER_BUTTON_DPAD_DOWN: move(1); break;
+        case SDL_CONTROLLER_BUTTON_DPAD_UP:
+        case SDL_CONTROLLER_BUTTON_DPAD_DOWN: {
+            const int dir = e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP ? -1 : 1;
+            move(dir);
+            g_hold = MenuHold{dir, e.cbutton.which, false, SDL_GetTicks() + kHoldFirstMs, 0};
+            break;
+        }
         case SDL_CONTROLLER_BUTTON_DPAD_LEFT: side(-1); break;
         case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: side(1); break;
         case SDL_CONTROLLER_BUTTON_A: menu_command(g_menu.choose(), 1); break;  // Cross (the bottom button)
         case SDL_CONTROLLER_BUTTON_B: back("Circle"); break;              // Circle (the right one)
         case SDL_CONTROLLER_BUTTON_GUIDE: close_menu("the Guide button"); break;
         case SDL_CONTROLLER_BUTTON_START: close_menu("Start"); break;
+        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:  // Select + R1 again closes the Cheats page it opened; R1 alone scrolls the quest card
+            if (g_menu.on_quests_page()) {
+                if (g_menu.scroll_detail(3)) menu_paint();
+            } else if (g_menu.on_cheats_page()) {
+                SDL_GameController *pad = SDL_GameControllerFromInstanceID(e.cbutton.which);
+                if (pad && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK)) close_menu("Select + R1");
+            }
+            break;
+        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:  // Select + L1 again closes the Quests page it opened
+            if (g_menu.on_quests_page()) {
+                SDL_GameController *pad = SDL_GameControllerFromInstanceID(e.cbutton.which);
+                if (pad && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK)) close_menu("Select + L1");
+                else if (g_menu.scroll_detail(-3)) menu_paint();  // L1 alone scrolls the quest card up
+            }
+            break;
         default: break;
         }
         return true;
-    case SDL_CONTROLLERBUTTONUP: return true;
+    case SDL_CONTROLLERBUTTONUP:
+        if (!g_hold.stick && (e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP || e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_DOWN)) g_hold.dir = 0;
+        return true;
     case SDL_CONTROLLERAXISMOTION:
         if (e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY) {
             // the left stick moves the highlight once per push
             int &was = g_stick_step[g_pads[1] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pads[1])) == e.caxis.which ? 1 : 0];
             const int now = e.caxis.value < -20000 ? -1 : e.caxis.value > 20000 ? 1 : (std::abs(e.caxis.value) < 8000 ? 0 : was);
-            if (now && now != was) move(now);
+            if (now && now != was) {
+                move(now);
+                g_hold = MenuHold{now, e.caxis.which, true, SDL_GetTicks() + kHoldFirstMs, 0};
+            }
+            if (!now && g_hold.stick) g_hold.dir = 0;
             was = now;
+        } else if (e.caxis.axis == SDL_CONTROLLER_AXIS_RIGHTY && g_menu.on_quests_page()) {
+            // the right stick scrolls the quest card, one step per push
+            static int rwas = 0;
+            const int now = e.caxis.value < -20000 ? -1 : e.caxis.value > 20000 ? 1 : (std::abs(e.caxis.value) < 8000 ? 0 : rwas);
+            if (now && now != rwas && g_menu.scroll_detail(now * 3)) menu_paint();
+            rwas = now;
         }
         return true;
     case SDL_MOUSEMOTION:
@@ -1253,6 +1555,27 @@ bool menu_event(const SDL_Event &e) {
 }
 
 void show_notice() {
+    static const char *last_live = nullptr;
+    const char *live = ps2::live_compile_status();
+    if (live != last_live) {
+        last_live = live;
+        if (live) {
+            g_notice_text = live;
+            g_notice_until = SDL_GetTicks() + 600000u;
+            if (!g_menu.is_open()) {
+                g_note_text = live;
+                g_note_until = SDL_GetTicks() + 600000u;
+                menu_paint(false);
+            }
+            refresh_title();
+        } else {
+            g_notice_text.clear();
+            g_note_text.clear();
+            if (!g_menu.is_open()) menu_paint(false);
+            refresh_title();
+        }
+    }
+    if (live) return;
     ps2::QuickNotice n;
     if (ps2::quick_notice(n)) {
         g_notice_text = n.text;
@@ -1265,7 +1588,10 @@ void show_notice() {
                 menu_paint(false);
             }
         }
-        if (n.kind == 2 && g_pipe) g_pipe->flush();  // the sound from before the load (the tone comes on top of the game's sound, so it stays)
+        if (n.kind == 2) {
+            if (g_pipe) g_pipe->flush();  // the sound from before the load (the tone comes on top of the game's sound, so it stays)
+            ps2::so3_voice::reset();
+        }
         if (g_beep_on && n.kind > 0) g_beep_request = n.kind;
         refresh_title();
     } else if (!g_notice_text.empty() && static_cast<Sint32>(SDL_GetTicks() - g_notice_until) >= 0) {
@@ -1276,6 +1602,27 @@ void show_notice() {
         g_note_text.clear();
         if (!g_menu.is_open()) menu_paint(false);
     }
+    storyguide::log_changes();
+    // the story heads-up: polled once a second, up for 9 seconds when a new step begins (the open guide already shows it)
+    if (ps2::so3_quests::enabled() && SDL_GetTicks() - g_heads_polled >= 1000) {
+        g_heads_polled = SDL_GetTicks();
+        std::vector<std::string> hu = storyguide::heads_up();
+        if (!hu.empty()) {
+            g_heads_lines = std::move(hu);
+            g_heads_until = SDL_GetTicks() + 9000;
+            if (!g_menu.is_open()) menu_paint(false);
+        } else if (!g_heads_lines.empty() && static_cast<Sint32>(SDL_GetTicks() - g_heads_until) >= 0) {
+            g_heads_lines.clear();
+            if (!g_menu.is_open()) menu_paint(false);
+        }
+    }
+    static bool guide_env_checked = false;  // PS2_STORY_GUIDE=1: the guide is up from the start (End still hides it)
+    if (!guide_env_checked) {
+        guide_env_checked = true;
+        if (std::getenv("PS2_STORY_GUIDE")) g_guide_open = true;
+    }
+    // the open story guide follows the game (a new story step, a loaded save) about twice a second
+    if (g_guide_open && !g_menu.is_open() && g_note_text.empty() && SDL_GetTicks() - g_guide_painted >= 500) menu_paint(false);
 }
 
 // PS2_HITCH_LOG=<ms>: SDL_PollEvent also pumps the system's messages and looks for controllers; say when it, or the handling of
@@ -1301,11 +1648,60 @@ struct EventTimer {
     }
 };
 
+// the held D-pad / stick direction steps the menu's highlight on (see MenuHold)
+void menu_hold_repeat() {
+    if (!g_hold.dir) return;
+    if (!g_menu.is_open() || g_menu.capturing()) {
+        g_hold.dir = 0;
+        return;
+    }
+    // a release the menu did not see (the menu closed and opened again, a controller unplugged) ends the hold too
+    SDL_GameController *pad = SDL_GameControllerFromInstanceID(g_hold.pad);
+    const bool held = pad && (g_hold.stick ? std::abs(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY)) >= 8000
+                                           : SDL_GameControllerGetButton(pad, g_hold.dir < 0 ? SDL_CONTROLLER_BUTTON_DPAD_UP : SDL_CONTROLLER_BUTTON_DPAD_DOWN));
+    if (!held) {
+        g_hold.dir = 0;
+        return;
+    }
+    const Uint32 now = SDL_GetTicks();
+    if (static_cast<Sint32>(now - g_hold.next) < 0) return;
+    g_menu.move(g_hold.dir);
+    menu_paint();
+    ++g_hold.steps;
+    g_hold.next = now + (g_hold.steps >= 6 ? kHoldFastMs : kHoldNextMs);
+}
+
+// Fast forward: ` (the key under Esc) held, or F6 to latch it on and off. The game runs up to kTurbo times its speed on the clock
+// (no wait for the sound device; the sound that piles up is dropped when it ends). PS2_TURBO=<2..8> changes the factor.
+std::atomic<bool> g_turbo_held{false}, g_turbo_latched{false};
+bool g_turbo_was = false;
+int turbo_factor() {
+    static const int f = [] {
+        const std::string v = ps2::os::env("PS2_TURBO");
+        const int n = v.empty() ? 3 : std::atoi(v.c_str());
+        return std::clamp(n, 2, 8);
+    }();
+    return f;
+}
+bool turbo_on() { return g_turbo_held.load(std::memory_order_relaxed) || g_turbo_latched.load(std::memory_order_relaxed); }
+
+// the note in the corner says when fast forward runs (it stays up while it does)
+void turbo_note() {
+    if (turbo_on()) {
+        g_note_text = ">> FAST FORWARD x" + std::to_string(turbo_factor()) + (g_turbo_latched.load() ? "   (F6: off)" : "");
+        g_note_until = SDL_GetTicks() + 24u * 3600u * 1000u;
+    } else if (g_note_text.rfind(">> FAST FORWARD", 0) == 0) {
+        g_note_until = SDL_GetTicks();
+    }
+    if (!g_menu.is_open()) menu_paint(false);
+}
+
 void poll() {
     window_stage("window thread: starting a pass of poll()");
     if (!g_script.empty()) play_pad_script();
     ps2::quick_watchdog();
     take_key_card_answer();
+    menu_hold_repeat();
     SDL_Event e;
     while (timed_poll_event(e)) {
         window_stage("handling a window event");
@@ -1326,6 +1722,23 @@ void poll() {
             if (e.key.keysym.scancode == SDL_SCANCODE_F5) ps2::quick_request(ps2::QuickKey::save);
             else if (e.key.keysym.scancode == SDL_SCANCODE_F8) ps2::quick_request(ps2::QuickKey::load);
             else if (e.key.keysym.scancode == SDL_SCANCODE_F9) ps2::quick_request(ps2::QuickKey::report);
+            else if (e.key.keysym.scancode == SDL_SCANCODE_GRAVE || e.key.keysym.scancode == SDL_SCANCODE_F6) {
+                const bool latch = e.key.keysym.scancode == SDL_SCANCODE_F6;
+                if (latch) g_turbo_latched = !g_turbo_latched.load();
+                else g_turbo_held = true;
+                std::fprintf(stderr, "[pace] fast forward %s (%s)\n", turbo_on() ? "on" : "off", latch ? "F6" : "`");
+                turbo_note();
+            }
+            else if (e.key.keysym.scancode == SDL_SCANCODE_END) {  // the story guide: shown over the picture, the game keeps running
+                g_guide_open = !g_guide_open;
+                std::fprintf(stderr, "[story] guide %s (End)\n", g_guide_open ? "shown" : "hidden");
+                menu_paint(false);
+            }
+        }
+        if (e.type == SDL_KEYUP && e.key.keysym.scancode == SDL_SCANCODE_GRAVE && g_turbo_held.load()) {
+            g_turbo_held = false;
+            std::fprintf(stderr, "[pace] fast forward %s (` let go)\n", turbo_on() ? "on" : "off");
+            turbo_note();
         }
         if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED && g_gpu_present) {
             int w = 0, h = 0;
@@ -1437,12 +1850,37 @@ void wait_until(std::uint64_t target) {
 
 void pace() {
     if (no_limit()) return;
+    if (turbo_on()) {
+        // fast forward: the clock alone, kTurbo frames per refresh period
+        g_turbo_was = true;
+        const std::uint64_t frequency = SDL_GetPerformanceFrequency();
+        const std::uint64_t period = frequency / (ps2::g_options.pal ? 50 : 60) / static_cast<std::uint64_t>(turbo_factor());
+        const std::uint64_t now = SDL_GetPerformanceCounter();
+        if (g_last && now < g_last + 2 * period) {
+            g_last += period;
+            wait_until(g_last);
+        } else {
+            g_last = now;
+        }
+        return;
+    }
+    if (g_turbo_was) {  // back to normal speed: drop the sound that piled up while fast forward ran, and start the frame grid again
+        g_turbo_was = false;
+        if (g_pipe) g_pipe->flush();
+        g_last = 0;
+    }
     static bool stuck = false;  // the device took no sound for a second; the clock paces the game until it takes some again
     if (g_audio && !audio_paced() && !stuck) {
         g_pipe->frame(audio_seconds());
         const double started = audio_seconds();
         const double frequency = static_cast<double>(SDL_GetPerformanceFrequency());
-        const double steer = std::clamp((g_pipe->queued_ms() - kSteerMs) / kSteerMs * 0.02, -0.01, 0.01);
+        // The queue as the device sees it jumps by a whole device block at a time (30 ms and more on wireless headsets), so steering from
+        // the raw value swung the frame length between -1% and +1% from one frame to the next. Steer from the level averaged over about
+        // half a second instead: the same correction on average, without the frame-to-frame swing.
+        static double level = -1.0;
+        const double queued = g_pipe->queued_ms();
+        level = level < 0.0 ? queued : level + (queued - level) / 30.0;
+        const double steer = std::clamp((level - kSteerMs) / kSteerMs * 0.02, -0.01, 0.01);
         const auto period = static_cast<std::uint64_t>(frequency / (ps2::g_options.pal ? 50.0 : 60.0) * (1.0 + steer));
         const std::uint64_t now = SDL_GetPerformanceCounter();
         // more than two frames behind (a load, a hold): start counting again from now rather than rushing to catch up
@@ -1477,12 +1915,15 @@ void pace() {
         stuck = waited >= 1.0;
         return;
     }
+    // No sound to pace by (no device, or one that stopped taking sound): the clock alone, on the same frame grid as above. This used
+    // SDL_Delay with the wait cut to whole milliseconds, so a frame ended up to a millisecond early or late, and every frame that ended
+    // even a little late started the grid again from that moment: the lost time was never made up and the game ran under 60 fps.
     const std::uint64_t frequency = SDL_GetPerformanceFrequency();
     const std::uint64_t period = frequency / (ps2::g_options.pal ? 50 : 60);
     const std::uint64_t now = SDL_GetPerformanceCounter();
-    if (g_last && now - g_last < period) {
-        SDL_Delay(static_cast<Uint32>((period - (now - g_last)) * 1000 / frequency));
+    if (g_last && now < g_last + 2 * period) {
         g_last += period;
+        wait_until(g_last);
     } else {
         g_last = now;
     }
@@ -1543,8 +1984,11 @@ void show_speed() {
     const double queued = queued_ms();
     char stretched[40] = "";  // "audio 62 ms" is the game's sound waiting; when it is played slower, by how much
     if (g_pipe && g_pipe->tempo() < 0.995) std::snprintf(stretched, sizeof stretched, ", stretched x%.1f", 1.0 / g_pipe->tempo());
-    std::snprintf(title, sizeof title, "ps2-native-recomp  %.1f fps  CPU %.0f%%  GPU %.0f%%  RAM %.0f MB  audio %.0f ms%s", static_cast<double>(frames) / seconds,
-                  (cpu - cpu_start) / seconds * 100.0, (gpu - gpu_start) / (seconds * 10.0), resident_mb(), queued, stretched);
+    if (ps2::control_paused())  // a play-testing program (control port) holds the game while it thinks: not a slowdown
+        std::snprintf(title, sizeof title, "ps2-native-recomp  paused by the play tester  RAM %.0f MB", resident_mb());
+    else
+        std::snprintf(title, sizeof title, "ps2-native-recomp  %.1f fps  CPU %.0f%%  GPU %.0f%%  RAM %.0f MB  audio %.0f ms%s", static_cast<double>(frames) / seconds,
+                      (cpu - cpu_start) / seconds * 100.0, (gpu - gpu_start) / (seconds * 10.0), resident_mb(), queued, stretched);
     g_speed_title = title;
     refresh_title();
     start = now;
@@ -1609,17 +2053,21 @@ struct FrameLog {
 FrameLog g_frame_log;
 
 void on_vblank() {
+    ps2::so3_voice::poll(ps2::g_ram, g_pad0_buttons.load(std::memory_order_relaxed), false, ps2::frames_run());
+    ps2::so3_cheats::tick(ps2::g_ram);
     show_speed();
     poll();
     present();
     pace();
     if (g_frame_log.file) g_frame_log.frame(0.0, 0.0, queued_ms());
     if (g_menu.is_open()) {  // the quick menu: this thread is the window's too, so it answers the window while the game waits
+        ps2::so3_voice::set_paused(true);
         const double since = audio_seconds();
         while (g_menu.is_open()) {
             poll();
             SDL_Delay(10);
         }
+        ps2::so3_voice::set_paused(false);
         if (g_pipe) g_pipe->note_wait(audio_seconds() - since);  // the wait is no slowness of the game: no stretched sound after it
         g_last = 0;
     }
@@ -1628,8 +2076,10 @@ void on_vblank() {
 // The quick menu with threads: the emulation thread waits here, at the end of its frame, until the menu closes.
 void hold_for_menu() {
     if (!g_menu_hold.load(std::memory_order_acquire)) return;
+    ps2::so3_voice::set_paused(true);
     const double since = audio_seconds();
     while (g_menu_hold.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    ps2::so3_voice::set_paused(false);
     if (g_pipe) g_pipe->note_wait(audio_seconds() - since);  // the wait is no slowness of the game: no stretched sound after it
     g_last = 0;
 }
@@ -1752,6 +2202,11 @@ void queue_audio(const std::int16_t *samples, std::size_t frames) {
     g_pipe->push(samples, frames, now);
 }
 
+void mix_overlay(std::int16_t *samples, std::size_t frames) {
+    ps2::so3_voice::mix(samples, frames);
+    mix_beep(samples, frames);
+}
+
 // The sound device asks for its next block (its own thread): the pipe hands over the game's sound, stretched when the game is slow,
 // and the tone for F5, F8 and F9 is mixed on top.
 void audio_callback(void *, Uint8 *stream, int length) {
@@ -1761,7 +2216,7 @@ void audio_callback(void *, Uint8 *stream, int length) {
         ps2::crash::enter_thread(ps2::crash::Thread::Sound);
     }
     ps2::crash::test_poll(ps2::crash::Thread::Sound);
-    g_pipe->render(reinterpret_cast<std::int16_t *>(stream), static_cast<std::size_t>(length) / 4, audio_seconds(), mix_beep);
+    g_pipe->render(reinterpret_cast<std::int16_t *>(stream), static_cast<std::size_t>(length) / 4, audio_seconds(), mix_overlay);
 }
 
 void write_audio_dumps() {
@@ -1798,6 +2253,7 @@ void finish_audio() {
     if (g_audio && g_pipe) {
         SDL_CloseAudioDevice(g_audio);  // the device thread stops here
         g_audio = 0;
+        ps2::so3_voice::stop();
         write_audio_dumps();
         const ps2sound::PipeStats s = g_pipe->stats();
         const double wall = s.first >= 0.0 ? s.last - s.first : 0.0;
@@ -1843,14 +2299,24 @@ bool open_window(bool fullscreen) {
         for (int i = 0; i < keymap::kLookCount; ++i)
             if (word == keymap::look_word(i) || word == std::to_string(i)) g_look = i, g_look_forced = true;
         if (!g_look_forced) std::fprintf(stderr, "[video] PS2_LOOK=%s is not crisp, crisp_edges, soft, soft_edges, sharp, sharp_edges or 0 to 5, ignored\n", word.c_str());
+    } else if (const std::string def_word = ps2::os::env("PS2_DEFAULT_LOOK"); !def_word.empty()) {
+        bool ok = false;
+        for (int i = 0; i < keymap::kLookCount; ++i)
+            if (def_word == keymap::look_word(i) || def_word == std::to_string(i)) g_look = i, ok = true;
+        if (!ok) std::fprintf(stderr, "[video] PS2_DEFAULT_LOOK=%s is not crisp, crisp_edges, soft, soft_edges, sharp, sharp_edges or 0 to 5, ignored\n", def_word.c_str());
     }
     load_keys();
-    // The inner resolution: PS2_SCALE when it is set, else the 'scale' line of keys.ini (the quick menu writes it), else 1. It is read
-    // when the graphics start (run_window, after this), so setting it here is in time.
+    // The inner resolution: PS2_SCALE when it is set, else the 'scale' line of keys.ini (the quick menu writes it), else
+    // PS2_DEFAULT_SCALE (launcher default, does not lock the menu), else 1. Read when the graphics start (run_window, after this).
     g_scale_locked = !ps2::os::env("PS2_SCALE").empty();
-    if (!g_scale_locked && g_keys.scale >= 1 && g_keys.scale <= 4) {
-        ps2::os::set_env("PS2_SCALE", std::to_string(g_keys.scale));
-        std::fprintf(stderr, "[video] resolution %dx from %s (scale = %d)\n", g_keys.scale, g_keys_path.c_str(), g_keys.scale);
+    if (!g_scale_locked) {
+        if (g_keys.scale >= 1 && g_keys.scale <= 4) {
+            ps2::os::set_env("PS2_SCALE", std::to_string(g_keys.scale));
+            std::fprintf(stderr, "[video] resolution %dx from %s (scale = %d)\n", g_keys.scale, g_keys_path.c_str(), g_keys.scale);
+        } else if (const std::string def = ps2::os::env("PS2_DEFAULT_SCALE"); !def.empty()) {
+            const int d = std::atoi(def.c_str());
+            if (d >= 1 && d <= 4) ps2::os::set_env("PS2_SCALE", std::to_string(d));
+        }
     }
     // The picture pace (ps2/pace.hpp): the 'pace' line of keys.ini, unless PS2_PACE is set. The runtime reads it at boot, after this.
     if (!g_keys.pace.empty() && ps2::os::env("PS2_PACE").empty()) {
@@ -1860,12 +2326,24 @@ bool open_window(bool fullscreen) {
     g_scale_now = std::clamp(std::atoi(ps2::os::env("PS2_SCALE").c_str()), 1, 4);
     g_scale_next = g_scale_now;
     ps2::set_video_scale(static_cast<std::uint32_t>(g_scale_now));
-    // the 2D art filter the same way: PS2_SHARP_2D, else the 'sharp_2d' line of keys.ini, else sharp (gpu.cpp reads it at its start)
+    // the 2D art filter the same way: PS2_SHARP_2D, else the 'sharp_2d' line of keys.ini, else PS2_DEFAULT_SHARP_2D (launcher default),
+    // else sharp (gpu.cpp reads it at its start)
     g_sharp_locked = !ps2::os::env("PS2_SHARP_2D").empty();
-    if (!g_sharp_locked && g_keys.sharp_2d >= 0) ps2::os::set_env("PS2_SHARP_2D", std::to_string(g_keys.sharp_2d));
+    if (!g_sharp_locked) {
+        if (g_keys.sharp_2d >= 0) {
+            ps2::os::set_env("PS2_SHARP_2D", std::to_string(g_keys.sharp_2d));
+        } else if (const std::string def = ps2::os::env("PS2_DEFAULT_SHARP_2D"); !def.empty()) {
+            const int d = std::atoi(def.c_str());
+            if (d >= 0 && d <= 2) ps2::os::set_env("PS2_SHARP_2D", std::to_string(d));
+        }
+    }
     g_sharp_now = ps2::os::env("PS2_SHARP_2D").empty() ? 1 : std::clamp(std::atoi(ps2::os::env("PS2_SHARP_2D").c_str()), 0, 2);
     g_sharp_next = g_sharp_locked ? g_sharp_now : (g_keys.sharp_2d >= 0 ? g_keys.sharp_2d : g_sharp_now);
-    Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
+    // PS2_WINDOW_HIDDEN=1: a measuring run nobody has to look at - the window is made but never shown (and never fullscreen), so the game
+    // runs with the real pacing, sound path and frame log while the screen stays as it is.
+    const bool hidden_window = !ps2::os::env("PS2_WINDOW_HIDDEN").empty();
+    if (hidden_window) fullscreen = false;
+    Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u) | (hidden_window ? SDL_WINDOW_HIDDEN : 0u);
 #ifdef __APPLE__
     if (!std::getenv("PS2_SDL_RENDERER")) flags |= SDL_WINDOW_METAL;
 #endif
@@ -1876,14 +2354,26 @@ bool open_window(bool fullscreen) {
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
         return false;
     }
-    SDL_ShowWindow(g_window);
-    SDL_RaiseWindow(g_window);
+    if (!hidden_window) {
+        SDL_ShowWindow(g_window);
+        SDL_RaiseWindow(g_window);
+    } else {
+        std::fprintf(stderr, "[window] hidden (PS2_WINDOW_HIDDEN): nothing is shown on the screen\n");
+    }
 #ifdef _WIN32
     SDL_SysWMinfo wm_info;
     SDL_VERSION(&wm_info.version);
     if (SDL_GetWindowWMInfo(g_window, &wm_info) && wm_info.subsystem == SDL_SYSWM_WINDOWS) {
-        ShowWindow(static_cast<HWND>(wm_info.info.win.window), SW_SHOWNORMAL);
-        SetForegroundWindow(static_cast<HWND>(wm_info.info.win.window));
+        HWND hwnd = static_cast<HWND>(wm_info.info.win.window);
+        const std::string icon_path = ps2::os::env("PS2_WINDOW_ICON");
+        if (!icon_path.empty()) {
+            HICON big_ico = static_cast<HICON>(LoadImageA(nullptr, icon_path.c_str(), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_LOADFROMFILE));
+            HICON small_ico = static_cast<HICON>(LoadImageA(nullptr, icon_path.c_str(), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_LOADFROMFILE));
+            if (big_ico) SendMessageA(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big_ico));
+            if (small_ico) SendMessageA(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small_ico));
+        }
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        SetForegroundWindow(hwnd);
     }
 #endif
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
@@ -1897,8 +2387,22 @@ bool open_window(bool fullscreen) {
     const std::string stretch = ps2::os::env("PS2_AUDIO_STRETCH"), stretch_max = ps2::os::env("PS2_AUDIO_STRETCH_MAX");
     config.stretch = stretch != "0";
     if (const double limit = std::atof(stretch_max.c_str()); limit >= 1.5 && limit <= 20.0) config.max_ratio = limit;
+    // PS2_AUDIO_CAP_HOLD_MS=<ms>: how long the sound may stay at the slowest tempo before it fades out (0 = no limit, stretch.hpp)
+    if (const std::string hold = ps2::os::env("PS2_AUDIO_CAP_HOLD_MS"); !hold.empty()) config.cap_hold_ms = std::max(0.0, std::atof(hold.c_str()));
     static ps2sound::SoundPipe pipe(config);
     g_pipe = &pipe;
+    ps2::so3_voice::init();
+    ps2::so3_quests::init();
+    {
+        // the cheats read and write Star Ocean 3's own addresses: only for its two discs (one program, two names)
+        // a disc boot names it the PS2's way, cdrom0:\SLUS_204.88;1: the name is after the last \, / or :, up to the ;
+        std::string name = ps2::g_options.program_path;
+        if (const std::size_t cut = name.find_last_of("\\/:"); cut != std::string::npos) name.erase(0, cut + 1);
+        if (const std::size_t semi = name.find(';'); semi != std::string::npos) name.erase(semi);
+        for (char &ch : name) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        ps2::so3_cheats::set_enabled(name == "SLUS_204.88" || name == "SLUS_208.91");
+        std::fprintf(stderr, "[cheats] %s for %s\n", ps2::so3_cheats::enabled() ? "on" : "off", name.c_str());
+    }
     want.callback = audio_callback;
     g_audio = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
     if (g_audio) {
@@ -2057,6 +2561,8 @@ int run_window(const std::function<int()> &emulate) {
         return result;
     }
     ps2::g_options.on_vblank = [] {
+        ps2::so3_voice::poll(ps2::g_ram, g_pad0_buttons.load(std::memory_order_relaxed), false, ps2::frames_run());
+        ps2::so3_cheats::tick(ps2::g_ram);  // the switches (infinite HP/MP, FOL lock, ...), on the game's own thread between its frames
         const auto t0 = WaitLog::Clock::now();
         ps2::post_present();
         const auto t1 = WaitLog::Clock::now();
@@ -2097,7 +2603,25 @@ int run_window(const std::function<int()> &emulate) {
         ps2::wake_render_thread();
     });
     const std::function<void(const std::uint32_t *, std::uint32_t, std::uint32_t)> copy = show_pixels, none;
+#ifdef PS2_PROFILE
+    const char *win_profile = std::getenv("PS2_PROFILE");
+    const bool profile_this_thread = win_profile && ps2::os::env("PS2_PROFILE_THREAD") == "window";
+    const char *win_profile_from = std::getenv("PS2_PROFILE_FROM");
+    if (profile_this_thread) start_profile(win_profile_from ? std::strtoull(win_profile_from, nullptr, 10) : 0);
+#endif
     while (!done.load()) {
+        {
+            // a paused game presents nothing, so the speed title would freeze on its last (falling) number: say why instead
+            static bool was_paused = false;
+            const bool paused = ps2::control_paused();
+            if (paused != was_paused) {
+                was_paused = paused;
+                if (paused) {
+                    g_speed_title = "ps2-native-recomp  paused by the play tester";
+                    refresh_title();
+                }
+            }
+        }
         if (ps2::hitch::on()) {  // PS2_HITCH_LOG=<ms>: the window's own event handling
             const auto p0 = WaitLog::Clock::now();
             poll();
@@ -2125,6 +2649,9 @@ int run_window(const std::function<int()> &emulate) {
         if (idle) g_waits.idle.store(g_waits.idle.load() + WaitLog::ms(t1));
     }
     emulation.join();
+#ifdef PS2_PROFILE
+    if (profile_this_thread) write_profile(win_profile);
+#endif
     ps2::flush_memory_card();
     finish_audio();
 #ifdef __APPLE__

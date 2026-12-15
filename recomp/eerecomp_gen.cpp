@@ -104,8 +104,8 @@ HeadChecks entry_head_checks(const Snr2Module &o, const Program &program) {
 // ---------------------------------------------------------------------------------------------------------------- capturing
 
 std::vector<std::uint32_t> code_windows(const std::vector<std::uint8_t> &elf) {
-    std::vector<std::uint32_t> out;
-    if (elf.size() < 52) return out;
+    std::set<std::uint32_t> unique;
+    if (elf.size() < 52) return {};
     const auto u32 = [&](std::size_t at) {
         std::uint32_t v = 0;
         if (at + 4 <= elf.size()) std::memcpy(&v, elf.data() + at, 4);
@@ -123,13 +123,54 @@ std::vector<std::uint32_t> code_windows(const std::vector<std::uint8_t> &elf) {
         if (at + 32 > elf.size()) break;
         const std::uint32_t type = u32(at), vaddr = u32(at + 8), filesz = u32(at + 16), memsz = u32(at + 20), flags = u32(at + 24);
         if (type != 1 || filesz || !memsz || !(flags & 1) || vaddr >= 0x02000000u) continue;  // no PT_LOAD, has contents, empty, not executable, or outside RAM
-        std::uint32_t base = vaddr & ~(kWindowUnit - 1);
-        const std::uint32_t limit = static_cast<std::uint32_t>(
-            std::min<std::uint64_t>(0x02000000ull, (std::uint64_t{vaddr} + memsz + kWindowUnit - 1) & ~std::uint64_t{kWindowUnit - 1}));
-        while (base < limit && std::find(out.begin(), out.end(), base) != out.end()) base += kWindowUnit;
-        if (base < limit) out.push_back(base);
+        unique.insert(vaddr & ~(kWindowUnit - 1));
     }
-    return out;
+    return {unique.begin(), unique.end()};
+}
+
+WindowLimits window_limits(const std::vector<std::uint8_t> &elf) {
+    WindowLimits limits;
+    if (elf.size() < 52) return limits;
+    const auto u32 = [&](std::size_t at) {
+        std::uint32_t v = 0;
+        if (at + 4 <= elf.size()) std::memcpy(&v, elf.data() + at, 4);
+        return v;
+    };
+    const auto u16 = [&](std::size_t at) {
+        std::uint16_t v = 0;
+        if (at + 2 <= elf.size()) std::memcpy(&v, elf.data() + at, 2);
+        return v;
+    };
+    std::map<std::uint32_t, std::size_t> counts;
+    std::map<std::uint32_t, std::uint32_t> ends;
+    const std::uint32_t phoff = u32(28);
+    const std::uint16_t phentsize = u16(42), phnum = u16(44);
+    for (std::uint32_t i = 0; i < phnum; ++i) {
+        const std::size_t at = static_cast<std::size_t>(phoff) + static_cast<std::size_t>(i) * phentsize;
+        if (at + 32 > elf.size()) break;
+        const std::uint32_t type = u32(at), vaddr = u32(at + 8), filesz = u32(at + 16), memsz = u32(at + 20), flags = u32(at + 24);
+        if (type != 1 || filesz || !memsz || !(flags & 1) || vaddr >= 0x02000000u) continue;
+        const std::uint32_t base = vaddr & ~(kWindowUnit - 1);
+        ++counts[base];
+        const std::uint64_t rounded = (static_cast<std::uint64_t>(vaddr) + memsz + kWindowUnit - 1) & ~static_cast<std::uint64_t>(kWindowUnit - 1);
+        ends[base] = std::max(ends[base], static_cast<std::uint32_t>(std::min<std::uint64_t>(0x02000000u, rounded)));
+    }
+    std::size_t total = 0;
+    for (const auto &[base, count] : counts) {
+        total += count;
+        limits.per_base = std::max(limits.per_base, count);
+    }
+    limits.total = std::max(limits.total, total);
+    std::uint64_t bytes = 0;
+    for (auto it = ends.begin(); it != ends.end(); ++it) {
+        auto next = it;
+        ++next;
+        const std::uint32_t next_base = next == ends.end() ? 0x02000000u : next->first;
+        const std::uint32_t limit = std::min(it->second, next_base);
+        if (limit > it->first) bytes += limit - it->first;
+    }
+    limits.bytes = std::max(limits.bytes, bytes);
+    return limits;
 }
 
 std::vector<std::pair<std::uint32_t, std::uint32_t>> file_segments(const std::vector<std::uint8_t> &elf) {

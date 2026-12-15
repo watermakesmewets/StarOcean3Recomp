@@ -39,10 +39,36 @@ std::size_t code_size(const Program &program) {
     return code;
 }
 
+std::vector<std::uint32_t> window_data_pointers(const Image &image, const Program &program, const Image &overlay, std::uint32_t base, std::uint32_t size) {
+    std::vector<std::uint32_t> found;
+    const auto word = [&overlay](std::uint32_t at) { return overlay.word(at).value_or(0); };
+    for (const auto &segment : image.segments()) {
+        for (std::size_t offset = 0; offset + 4 <= segment.bytes.size(); offset += 4) {
+            const std::uint32_t at = segment.address + static_cast<std::uint32_t>(offset);
+            if (program.is_code(at)) continue;
+            std::uint32_t target = 0;
+            std::memcpy(&target, segment.bytes.data() + offset, 4);
+            if (!(target & 3u) && target - base < size && function_start_after_return(word, target)) found.push_back(target);
+        }
+    }
+    std::sort(found.begin(), found.end());
+    found.erase(std::unique(found.begin(), found.end()), found.end());
+    return found;
+}
+
 std::uint32_t word_at(const Snr2Module &m, std::uint32_t at) {
     std::uint32_t value;
     std::memcpy(&value, m.bytes.data() + at, 4);
     return value;
+}
+
+bool mwo3(const Snr2Module &o) { return o.bytes.size() >= 0x40 && word_at(o, 0) == 0x336F574Du; }
+
+std::pair<std::uint32_t, std::uint32_t> overlay_text_range(const Snr2Module &o) {
+    if (!mwo3(o)) return {o.base, o.base + o.size};
+    const std::uint32_t text = word_at(o, 0x0C);
+    if (text > o.size - 0x40) throw std::runtime_error("MWo3 text section exceeds image");
+    return {o.base + 0x40, o.base + 0x40 + text};
 }
 
 std::vector<std::pair<std::uint32_t, std::uint32_t>> checks_for(const Snr2Module &m, const Program &program) {
@@ -81,10 +107,28 @@ std::vector<Snr2Module> read_modules(const std::string &dir) {
 // with no file contents. The pipeline captures what the game unpacks into it
 // as files named <base>_<name>.bin, one content per file, and this reads them
 // all as images of the one window, each a module to translate for that base.
-std::vector<Snr2Module> read_overlays(const std::string &dir) {
+// Subfolders hold offline images separately from the bounded live capture cache.
+constexpr std::size_t kMaxOverlayFiles = 128;
+constexpr std::uint64_t kMaxOverlayBytes = 64u << 20;
+
+std::vector<Snr2Module> read_overlays(const std::string &dir, const WindowLimits &limits) {
+    const std::size_t max_files = std::max(kMaxOverlayFiles, limits.total);
+    const std::uint64_t max_bytes = std::max(kMaxOverlayBytes, limits.bytes);
     std::vector<Snr2Module> overlays;
-    for (const auto &path : std::filesystem::directory_iterator(ps2::os::path(dir))) {
-        if (!path.is_regular_file() || path.path().extension() != ".bin") continue;
+    std::size_t files = 0;
+    std::uint64_t bytes = 0;
+    for (auto it = std::filesystem::recursive_directory_iterator(ps2::os::path(dir)); it != std::filesystem::recursive_directory_iterator(); ++it) {
+        const auto &path = *it;
+        if (it.depth() >= 1 && path.is_directory()) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        if (it.depth() > 1 || !path.is_regular_file() || path.path().extension() != ".bin") continue;
+        ++files;
+        if (files > max_files) throw std::runtime_error("too many overlay images in " + dir);
+        const std::uintmax_t file_size = path.file_size();
+        bytes += file_size;
+        if (bytes > max_bytes) throw std::runtime_error("overlay images exceed " + std::to_string(max_bytes) + " bytes in " + dir);
         const std::string stem = ps2::os::utf8(path.path().stem());
         const auto split = stem.find('_');
         if (split == std::string::npos) continue;
@@ -98,8 +142,21 @@ std::vector<Snr2Module> read_overlays(const std::string &dir) {
         o.base = static_cast<std::uint32_t>(std::stoul(base, nullptr, 16));
         o.code_begin = 0;
         o.code_end = o.size;
+        // Metrowerks' mwOverlayInit calls the functions in this table, even when no translated code calls them.
+        if (mwo3(o)) {
+            const Image raw = Image::raw(o.base, o.bytes, {o.base, o.base + o.size});
+            const std::uint32_t init = word_at(o, 0x18), end = word_at(o, 0x1C);
+            if (init >= o.base && end >= init && end - o.base <= o.size && !(init & 3u) && !(end & 3u))
+                for (std::uint32_t at = init; at < end; at += 4) {
+                    const std::uint32_t target = word_at(o, at - o.base);
+                    if (!(target & 3u) && target - o.base < o.size && tentative_entry(raw, target)) o.seeds.push_back(target);
+                }
+        }
         o.name = stem;
-        if (std::any_of(overlays.begin(), overlays.end(), [&](const Snr2Module &m) { return m.base == o.base && m.bytes == o.bytes; })) continue;
+        if (const auto it = std::find_if(overlays.begin(), overlays.end(), [&](const Snr2Module &m) { return m.name == stem; }); it != overlays.end()) {
+            if (it->base == o.base && it->bytes == o.bytes) continue;
+            throw std::runtime_error("overlay image name is used for different content: " + stem);
+        }
         overlays.push_back(std::move(o));
     }
     std::sort(overlays.begin(), overlays.end(), [](const Snr2Module &a, const Snr2Module &b) { return a.name < b.name; });
@@ -215,7 +272,10 @@ int main(int argc, char **argv) {
     }
 
     try {
-        const Image image = Image::load(elf_path);
+        std::ifstream elf_file(ps2::os::path(elf_path), std::ios::binary);
+        if (!elf_file) throw std::runtime_error("cannot open " + elf_path);
+        const std::vector<std::uint8_t> elf{std::istreambuf_iterator<char>(elf_file), {}};
+        const Image image = Image::load(elf);
         const Entries entries = entries_path.empty() ? Entries{} : read_entries(entries_path);
         const Links imports = snr2_imports(image);
         Program program = analyse(image, entries.main, dynamic_sites(imports));
@@ -254,8 +314,9 @@ int main(int argc, char **argv) {
         if (!modules.empty())
             std::printf("%zu modules, code %zu instructions (%zu KiB), %zu sites in the program linked at run time\n", modules.size(), module_code,
                         module_code * 4 / 1024, imports.size());
-        const std::vector<Snr2Module> overlays =
-            overlays_dir.empty() || !std::filesystem::exists(ps2::os::path(overlays_dir)) ? std::vector<Snr2Module>{} : read_overlays(overlays_dir);
+        const std::vector<Snr2Module> overlays = overlays_dir.empty() || !std::filesystem::exists(ps2::os::path(overlays_dir))
+                                                     ? std::vector<Snr2Module>{}
+                                                     : read_overlays(overlays_dir, window_limits(elf));
         // Data in a window lives and dies with the game, so captures of one
         // image differ in bytes it wrote since. The code identifies the image:
         // analyse every capture with the same seeds, group the ones answering
@@ -269,16 +330,23 @@ int main(int argc, char **argv) {
         std::map<std::string, std::set<std::uint32_t>> window_offsets;
         std::map<std::uint32_t, std::vector<std::pair<std::string, std::vector<std::pair<std::uint32_t, std::uint32_t>>>>> code_signatures;
         std::set<std::string> representatives;
+        Search window_search;
+        window_search.after_return = true;
+        std::size_t data_candidates = 0;
         for (const Snr2Module &o : overlays) {
             if (!window_seeds.count(o.base)) window_seeds[o.base] = window_entries(image, program, o.base, o.size);
             if (const auto it = entries.modules.find(o.name); it != entries.modules.end())
                 for (const std::uint32_t entry : it->second) window_tokens[o.base].insert(entry);
         }
         for (const Snr2Module &o : overlays) {
-            Image candidate = Image::raw(o.base, o.bytes, {0, o.size});
+            const auto text = overlay_text_range(o);
+            Image candidate = Image::raw(o.base, o.bytes, text);
             std::vector<std::uint32_t> seeds = window_seeds[o.base];
+            seeds.insert(seeds.end(), o.seeds.begin(), o.seeds.end());
             for (const std::uint32_t entry : window_tokens[o.base]) seeds.push_back(o.base + entry);
-            const Program signature_program = analyse(candidate, seeds, {});
+            window_search.candidates = window_data_pointers(image, program, candidate, text.first, text.second - text.first);
+            data_candidates += window_search.candidates.size();
+            const Program signature_program = analyse(candidate, seeds, {}, window_search);
             std::vector<std::pair<std::uint32_t, std::uint32_t>> signature;
             for (std::uint32_t at = 0; at + 4 <= o.size; at += 4)
                 if (signature_program.is_code(o.base + at)) {
@@ -299,15 +367,27 @@ int main(int argc, char **argv) {
         }
         for (const Snr2Module &o : overlays) {
             if (!representatives.count(o.name)) continue;
-            images.push_back(Image::raw(o.base, o.bytes, {0, o.size}));
+            const auto text = overlay_text_range(o);
+            images.push_back(Image::raw(o.base, o.bytes, text));
             std::vector<std::uint32_t> seeds = window_seeds[o.base];
+            seeds.insert(seeds.end(), o.seeds.begin(), o.seeds.end());
             // Entry tokens name module positions, and unlike a relocatable
             // module this image occupies a real address.
             for (const std::uint32_t entry : window_offsets[o.name]) seeds.push_back(o.base + entry);
-            programs.push_back(analyse(images.back(), seeds, {}));
+            window_search.candidates = window_data_pointers(image, program, images.back(), text.first, text.second - text.first);
+            programs.push_back(analyse(images.back(), seeds, {}, window_search));
             overlay_code += code_size(programs.back());
+            const HeadChecks heads = entry_head_checks(o, programs.back());
+            std::set<std::uint32_t> soft_offsets;
+            for (std::size_t k = 0; k < heads.soft.size();) {
+                const std::uint32_t n = heads.soft[k + 1];
+                for (std::uint32_t j = 0; j < n; ++j) soft_offsets.insert(heads.soft[k + 2 + 2 * j]);
+                k += 2 + 2 * n;
+            }
+            auto checks = checks_for_window(o, programs.back());
+            checks.erase(std::remove_if(checks.begin(), checks.end(), [&](const auto &check) { return soft_offsets.count(check.first) != 0; }), checks.end());
             translations.push_back({&images.back(), &programs.back(), nullptr, "m_" + o.name + "_", false, o.name, o.size,
-                                    checks_for_window(o, programs.back()), true, o.base});
+                                    std::move(checks), true, o.base, heads.soft});
             for (std::uint32_t pc = o.base; pc < o.base + o.size; pc += 4) {
                 if (!programs.back().is_code(pc)) continue;
                 const Insn i = decode(*images.back().word(pc), pc);
@@ -327,9 +407,9 @@ int main(int argc, char **argv) {
         if (!overlays.empty()) {
             std::size_t called_entries = 0;
             for (const auto &[base, seeds] : window_seeds) called_entries += seeds.size();
-            std::printf("%zu distinct code window images of %zu captured, code %zu instructions (%zu KiB), %zu entry points called from the program\n",
+            std::printf("%zu distinct code window images of %zu captured, code %zu instructions (%zu KiB), %zu entry points called from the program, %zu pointers from program data\n",
                         std::count_if(overlays.begin(), overlays.end(), [&](const Snr2Module &o) { return representatives.count(o.name) != 0; }),
-                        overlays.size(), overlay_code, overlay_code * 4 / 1024, called_entries);
+                        overlays.size(), overlay_code, overlay_code * 4 / 1024, called_entries, data_candidates);
         }
 
         if (!out.empty()) {

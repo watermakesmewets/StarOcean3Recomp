@@ -10,8 +10,7 @@ target of the branch before the slot instead of the subroutine.
 No game data: the programs are made up. Each one is translated, compiled with clang++ and run; the answer it must give is
 what the vector unit does (written next to each program). The checks:
   1. a BAL in a delay slot, reached by a jump: the subroutine runs (vi2 = 3, not 2);
-  2. the same slot reached through its own branch: that branch has a branch in its delay slot, which is left to the
-     interpreter at the branch (upstream c243416), and nothing compiled runs after it;
+  2. the same slot reached through its own branch: the outer fallthrough pair runs once, then the BAL target runs;
   3. a slot that reads Q (ADDq) and is a jump target, after a divide: it reads the new quotient both ways (vi2 = 1);
   4. a plain slot that is a jump target, reached both ways: the code after it runs once (vi3 = 1 / 2).
 
@@ -97,7 +96,7 @@ int main() {
     struct Run { int fn; unsigned vi1, reg, want; const char *what; unsigned hop = 0; };
     const Run runs[] = {
         {0, 0, 2, 3, "a BAL in a delay slot, reached by a jump, calls its subroutine"},
-        {0, 1, 2, 0, "the slot reached through its own branch (a branch in a delay slot) is left to the interpreter at that branch", 0x10},
+        {0, 1, 2, 3, "a nested BAL runs the outer fallthrough pair and then its own target"},
         {1, 0, 2, 1, "a slot that reads Q, reached by a jump, sees the new quotient"},
         {1, 1, 2, 1, "the same slot reached through its branch (not taken) sees it too"},
         {2, 0, 3, 2, "a plain slot reached by a jump runs once"},

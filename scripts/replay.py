@@ -89,7 +89,10 @@ def resolve(path_text, game, what):
     if game:
         base = ROOT / "games" / game
         name = Path(path_text).name if path_text else ""
-        guess = base / ("disc.iso" if what == "disc" else f"disc/{name}")
+        if what == "disc":
+            guess = base / "disc.iso"
+        else:
+            guess = base / ("disc2" if what == "disc2" else "disc") / name
         if guess.exists():
             return guess
     sys.exit(f"replay: cannot find the {what} ({path_text or 'not in the recording'}); give --game <name> or --{what}")
@@ -103,6 +106,7 @@ def main():
     ap.add_argument("--game-dir", type=Path, help="game folder for caches and build inputs (default: from the recording)")
     ap.add_argument("--program", help="the game's program (default: from the recording)")
     ap.add_argument("--disc", help="the disc image (default: from the recording)")
+    ap.add_argument("--disc2", help="the second disc image, when the recording changes discs (default: from the recording's 'disc2' line)")
     ap.add_argument("--exe", help="ps2run (default: build/native-<game>/ps2run)")
     ap.add_argument("--card", help="the memory card the recording began with: none, new (an empty new card) or a file (default: from the recording)")
     ap.add_argument("--log", help="keep the full log in this file")
@@ -137,6 +141,7 @@ def main():
     disc_boot = not args.program and head.get("disc-program") == "1"
     program = None if disc_boot else (Path(args.program) if args.program else resolve(program_text, game, "program"))
     disc = Path(args.disc) if args.disc else resolve(head.get("disc", ""), game, "disc")
+    disc2 = Path(args.disc2) if args.disc2 else (resolve(head["disc2"], game, "disc2") if head.get("disc2") else None)
     exe = Path(args.exe) if args.exe else None
     if exe is None:
         for name in ("ps2run.exe", "ps2run"):
@@ -152,6 +157,8 @@ def main():
     work = Path(tempfile.mkdtemp(prefix="replay_"))
     try:
         cmd = [str(exe), *([] if disc_boot else [str(program)]), "--disc", str(disc), "--replay", str(inputs), "--quick-dir", str(work)]
+        if disc2:
+            cmd += ["--disc2", str(disc2)]
         if game_dir:
             cmd += ["--game-dir", str(game_dir)]
         if args.go_on:

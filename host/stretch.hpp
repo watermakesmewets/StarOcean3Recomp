@@ -72,6 +72,10 @@ struct PipeConfig {
     double pace_ms = 80.0;        // the emulation waits while more than this is waiting
     double pace_stretch_ms = 120.0;  // minimum recovery headroom; a long recent gap may require more
     double restart_ms = 50.0;     // after running dry: play again once this much is waiting
+    // At the slowest tempo the stretcher repeats each short piece of sound five times: for a moment that keeps the sound going,
+    // held for seconds (an area load) it is a loud buzz. After this long at the cap the sound fades out and waits for the game, as
+    // when it runs dry (0 = stay at the cap however long). PS2_AUDIO_CAP_HOLD_MS sets it.
+    double cap_hold_ms = 250.0;
 };
 
 struct PipeStats {
@@ -155,6 +159,8 @@ private:
     // device thread only
     double level_ms_ = -1.0, last_render_ = -1.0;
     bool starved_ = true, playing_ = false, fade_in_ = false, prev_complete_ = false, last_live_ = false;
+    double capped_since_ = -1.0;  // when the tempo reached the cap (device thread), -1 when it is above it
+    bool cap_muted_ = false;      // faded out after cap_hold_ms at the cap: plays again once the tempo it would get is above the cap
     std::int16_t last_[2] = {0, 0};
     double first_ = -1.0;
 

@@ -526,8 +526,7 @@ int main(int argc, char **argv) {
         std::ofstream(out / std::format("{}.wasm", test), std::ios::binary).write(reinterpret_cast<const char *>(wasm.data()), wasm.size());
     }
 
-    // A branch with a branch in its delay slot is left to the interpreter (upstream c243416): at the entry the program is not
-    // compiled at all, further in the compiled code hands that instruction to the interpreter.
+    // Native code carries both outstanding branches. Wasm still leaves a nested branch to the interpreter.
     for (const bool at_entry : {true, false}) {
         Program p{900u + at_entry, 0, std::vector<std::uint8_t>(16384)};
         const unsigned at = at_entry ? 0 : 16;
@@ -546,7 +545,7 @@ int main(int argc, char **argv) {
         if (ps2::vu::jit::translate(p.code.data(), 0, {0x1000}, wasm) == at_entry) { std::fprintf(stderr, "Wasm translation of a double branch %s\n", at_entry ? "worked at the entry" : "failed further in"); return 1; }
         std::string name;
         const std::string text = generate(p, name);
-        if (text.find(std::format("vhop(hop, (({}u + sh) & 16383u))", at)) == std::string::npos && text.find(std::format("vu::interpret(1, (({}u + sh) & 16383u))", at)) == std::string::npos) { std::fprintf(stderr, "the double branch at %u is not left to the interpreter\n", at); return 1; }
+        if (name.empty() || text.find("LN_") == std::string::npos) { std::fprintf(stderr, "the double branch at %u is not compiled as control states\n", at); return 1; }
     }
 
     // The pipeline stall cases: compiled here, run by the interpreter harness, the native main and node.

@@ -1,4 +1,148 @@
-# ps2-native-recomp
+# Star Ocean: Till the End of Time — Native PC
+
+**Star Ocean 3 (PS2, US, SLUS-20488 / Disc 2 SLUS-20891) as a native Windows program**: the game's own code recompiled to
+C++, the rest of the console rebuilt around it, 60 fps and both discs playable.
+
+A fan project by **watermakesmewets** and **makssiful**, built on the PS2 static recompiler
+**[ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp)** by exoteric33, which builds on
+**[ps2-web-recomp](https://github.com/snuri00/ps2-web-recomp)** by Samir Nuri (both MIT). The engine's own README follows below
+this section. See [Credits](#credits) and [LEGAL.md](LEGAL.md).
+
+> **Bring your own discs.** This repository has **no game data**: no disc images, no BIOS, no game code, textures, sound or
+> text from the game. The program reads your own legally dumped Star Ocean 3 discs at run time. Please don't open issues asking
+> for game files or packs.
+>
+> Not affiliated with or endorsed by Square Enix, tri-Ace or Sony.
+
+## Screenshots
+
+![Star Ocean 3 running as a native PC program](docs/screenshots/gameplay.jpg)
+
+| | |
+|---|---|
+| ![Quests & Story Guide](docs/screenshots/quests.jpg) | ![Cheats](docs/screenshots/cheats.jpg) |
+| **Quests & Story Guide** (Page Up): all 85 story steps, side quests, inventors and post-game, with a walkthrough, boss tips, missables, treasure and Private Actions for each | **Cheats** (Page Down): money, party, items, battle and game hacks |
+| ![Story guide overlay](docs/screenshots/story-guide.jpg) | ![Fast forward](docs/screenshots/fast-forward.jpg) |
+| **Story guide** (End): where you are and what's next, over the running game | **Fast forward** (hold <code>`</code>, or F6 to toggle) |
+
+<sub>Screenshots of the program running Star Ocean: Till the End of Time from our own disc. Game images © tri-Ace / Square Enix.</sub>
+
+---
+
+## What you get
+
+- **The whole game, both discs.** Disc 1 to Disc 2 through *Change disc* in the F1 menu (or `--disc2`), and save states that
+  find their disc on another PC.
+- **4x HD texture packs** at 2560x1792 inner resolution (the program loads them; the packs themselves are not distributed):
+  - **FIS pack:** 3,722 world and character textures, re-tinted live to every palette variant the game uses (area tints,
+    lighting) with the palette's own transparency.
+  - **Extra pack:** textures that aren't FIS images on the disc (field ground and more), matched by shape.
+  - **UI pack:** menus, battle HUD, results screen, portraits.
+  - **HD font:** every text colour, built in the background so menus don't stutter.
+- **60 fps, measured:** 60.0 fps average in the Spiral Tower with battles (minimum 58.7), 60.0 fps in Peterny with no frame over
+  18.5 ms (owner's PC, scale 4). 59.9 fps over a field, battle and results run on an RTX 5090.
+- **480p progressive scan** (patch), widescreen, AMD CAS sharpening, 16x anisotropic filtering, sharp 2D, picture styles.
+- **Late-game fights don't freeze:** code the build didn't have is translated while you play, by code island. In a Spiral Tower
+  fight from an empty cache that's 5 short stops, where it used to be 106 stops and 14 minutes of waiting. It's kept for next time.
+- **Quick saves** (F5 / F8) next to the game's own memory card saves, and **problem reports** (F9) that save the exact state.
+- **Quests & Story Guide** in the quick menu: the main story in 85 steps (both discs) with where to go, a walkthrough, boss
+  tips, things you can miss, treasure and shops, and Private Actions; plus side quests, inventors and post-game, with
+  checkmarks kept per memory card save. A **NEW STEP** note pops up when the story moves on (`PS2_STORY_HEADSUP=0` turns it
+  off).
+- **Cheats:** FOL, EXP, levels, items, battle trophies, infinite HP/MP and Fury, and *game hacks* (save anywhere, enemies at
+  1 HP, 1 FOL shops, full EXP for every member, infinite items in battle). Game hacks only change the game's code while that
+  code is loaded and put it back when turned off.
+- **Fast forward:** hold <code>`</code> or toggle with F6 (3x; `PS2_TURBO=2` to `8` sets the speed).
+- Controller or keyboard and mouse, keys you can change.
+- A **control port** so a script can play the game (`--control <port>`, see [`docs/control-port.md`](docs/control-port.md)), used
+  for automated play tests and speed runs.
+
+## Keys
+
+| Key | What it does |
+|---|---|
+| **F1** | Quick menu (also Select + Start on a controller): change disc, picture, keys, saves |
+| **F2** | Next picture style |
+| **Page Up** | Quests & Story Guide (Select + L1 on a controller) |
+| **Page Down** | Cheats (Select + R1 on a controller) |
+| **`** (hold) / **F6** | Fast forward while held / on-off |
+| **F5 / F8** | Quick save / quick load |
+| **F9** | Problem report: saves a state, the memory card and a log to send in |
+| **F11** | Fullscreen on / off |
+| **End** | Story guide: where you are in the main story and what to do next (both discs; the game keeps running). `PS2_STORY_GUIDE=1` opens it at start, `PS2_STORY_LOG=1` logs each step change. See [`docs/story-guide.md`](docs/story-guide.md) |
+
+## Playing it
+
+1. Dump your own discs and put them in `games/so3/` (`disc.iso`, Disc 2). HD texture packs, if you make your own, go next to
+   them (`fis-hd/`, `extra-hd/`, `ui-pack/`, `font-hd/`); none are distributed here. The folder is git-ignored.
+2. Start **`StarOcean3.exe`**, the launcher. It wires up the packs and the settings by itself.
+3. Settings are in `games/so3/launcher.ini`: `backend` (vulkan / dx12), `scale` (1 to 4; 4 = 2560x1792), `fullscreen`,
+   `widescreen`, `progressive_scan`, `sharpen`, `aniso`, `sharp_2d`, `look`, `hd_textures`, `capture` (collect new textures
+   for the next HD batch). If it ever drops below 60 fps on your PC, try `scale = 3`.
+
+## Building
+
+All paths, pack locations, runtime switches, build commands and safety rules are in **[`AGENTS.md`](AGENTS.md)**; AI agents
+read it automatically. In short: build the runtime library first, then `ps2run`, then the launcher. The quick menu's font
+(Windows' Bahnschrift, which may not be redistributed) is baked from your own Windows copy when CMake configures; that needs
+Python with Pillow (`pip install pillow`). **Rebuild the runtime library
+after any change under `runtime/`**, otherwise `ps2run` links the old code without any error.
+
+## Testing tools
+
+- `scripts/so3_perf_run.py`: one scripted scene with the launcher's settings, every frame timed, hidden window
+  (see [`docs/so3-perf-tour.md`](docs/so3-perf-tour.md)).
+- `scripts/so3_tour.py`: a headless play tour over a set of saves (33 community saves tested: 0 crashes).
+- `PS2_FRAME_LOG=<file>`: one line per frame. If `wait_window_ms` is large, rendering is the limit; if `cpu_ms` is large,
+  emulation is.
+
+## Status
+
+| | |
+|---|---|
+| Story | Both discs reach gameplay; community saves from the Evacuation Corridor to the Spiral Tower and post-game load and play |
+| Speed | 60 fps in the measured areas at 4x (see above); overlays baked into the build (P-04) |
+| Movies | FMVs play (B-14 fixed: DMAC `Dn_CHCR` write while running) |
+| HD | FIS + extra + UI + font packs in; follow-ups listed in the worklist (H-01/02, H-05 to H-09, H-13 movies, H-20 detail repair) |
+
+**Known open items:**
+- The owner still sees **lag in Peterny and other towns/fields in the real window**: top priority.
+- **P-06** the render thread slows down late in a long session. **P-08** sound stretch. **P-09** leaving the Kirlsa inn takes
+  7.4 s to load.
+- **B-01** battle swirl block, **B-02** battle effects at 4x, **B-03** minimap seams, **B-07** disc-swap edge cases,
+  **B-15** Disc 2 audio gaps.
+- A PC whose build has not baked the captured overlays (P-04: one `port.sh` rebuild after capturing, done on the owner's PC)
+  pauses a few seconds the first time it meets an area's code.
+
+## Docs
+
+[`AGENTS.md`](AGENTS.md) build and packs ·
+[`docs/so3-perf-tour.md`](docs/so3-perf-tour.md) speed runs and the save tour · [`docs/control-port.md`](docs/control-port.md)
+scripted play · [`docs/ps2-era-lessons.md`](docs/ps2-era-lessons.md) lessons for native ports ·
+[`docs/disc-boot.md`](docs/disc-boot.md) · [`docs/aot-window-capture.md`](docs/aot-window-capture.md)
+
+## Credits
+
+- **Engine:** [ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp) by exoteric33, built on
+  [ps2-web-recomp](https://github.com/snuri00/ps2-web-recomp) by Samir Nuri. MIT licensed; their copyright notices are kept in
+  [LICENSE](LICENSE). Everything that makes a PS2 game run here is their work first.
+- **Star Ocean 3 port:** watermakesmewets and makssiful (frame pacing and speed work), with AI coding assistants.
+- **Menu icons:** [Lucide](https://lucide.dev) (ISC license, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). Menu
+  font: Bahnschrift by Microsoft, not included; it is baked from the builder's own Windows copy.
+- **Cheat codes:** the CodeBreaker codes behind the *Game hacks* cheats were published by AlmarsGuides
+  (almarsguides.com) and decrypted with [cb2util](https://github.com/mlafeldt/cb2util) by Mathias Lafeldt. No cb2util code is
+  included.
+- **Story / quest guide:** written in our own words from community guides and wikis, mainly ludo.guide, the Star Ocean Wiki
+  (starocean.fandom.com), gamerstemple.com, tinyelfmage, RPGClassics, SuperCheats, GameFAQs and SDA Knowledge Base. Thank you to
+  all of their authors.
+- **Star Ocean: Till the End of Time** © 2003-2004 tri-Ace / Square Enix. All trademarks belong to their owners. See
+  [LEGAL.md](LEGAL.md).
+
+---
+
+# About the engine: ps2-native-recomp
+
+*Everything below is the engine's own README, unchanged.*
 
 Turns a PS2 game disc you own into a native Windows or Linux program by static recompilation: the code of the PS2's
 main processor is translated to C++ and compiled, and the rest of the console is emulated. 55 games work as far as they
@@ -209,6 +353,8 @@ prints. Checked on CachyOS with an NVIDIA graphics card.
   game's buttons (the F1 card shows which is which), **Esc** is Start.
 - A game controller works too (any controller SDL knows).
 - **F5** quick save, **F8** quick load, **F11** full screen, **F2** switches between picture styles.
+- **Games on two discs:** start with `--disc2 <second image>` (or set `PS2_DISC2`), then pick *Change disc* in the F1 menu when
+  the game asks for the other disc: the tray opens, and the other disc goes in 60 vblanks later ([docs/disc-boot.md](docs/disc-boot.md)).
 - Twice the resolution: set `PS2_SCALE=2` before starting the game (for a strong graphics card).
 - Widescreen and other patches: in the app, *Choose extras...* looks up PCSX2's community patches for the game when you
   ask it to. On the command line: `port.sh --pnach FILE --pnach-section "Widescreen 16:9"`.

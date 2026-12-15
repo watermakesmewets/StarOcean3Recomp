@@ -7,6 +7,7 @@
 #include "ps2/state.hpp"
 #include "ps2/system.hpp"
 
+#include <cstdlib>
 #include <cstdio>
 #include <ctime>
 #include <vector>
@@ -58,6 +59,7 @@ std::uint32_t g_stream_pos = 0;
 // not part of a save state (0 after loading one: sceCdStStat then answers kStreamBufferDefault until the game sets the stream up again).
 std::uint32_t g_stream_buffer = 0;
 std::uint32_t g_stream_banks = 0;
+std::uint32_t g_stream_read_ret = 0;
 constexpr std::uint32_t kStreamBufferDefault = 16;
 
 // sceCdStStat of a full buffer. cdvdstm.c fills one bank after the other and never the bank the reader is in, so a full buffer holds all
@@ -68,7 +70,13 @@ std::uint32_t stream_full() {
     return (g_stream_banks - 1) * (g_stream_buffer / g_stream_banks);
 }
 
-std::uint64_t delay(std::uint32_t sectors) { return usec_to_cycles(400) + static_cast<std::uint64_t>(sectors) * usec_to_cycles(200); }
+// The read time of the EE's file server (sceCdRead through cdvdfsv): a start and a time per sector, about a PS2 drive.
+// PS2_CD_SEEK_US / PS2_CD_SECTOR_US (as in cdvd.cpp) shorten it: a game that waits for its reads loads faster.
+std::uint64_t delay(std::uint32_t sectors) {
+    static const std::uint64_t seek = usec_to_cycles(std::getenv("PS2_CD_SEEK_US") ? std::strtoul(std::getenv("PS2_CD_SEEK_US"), nullptr, 10) : 400);
+    static const std::uint64_t per = usec_to_cycles(std::getenv("PS2_CD_SECTOR_US") ? std::strtoul(std::getenv("PS2_CD_SECTOR_US"), nullptr, 10) : 200);
+    return seek + static_cast<std::uint64_t>(sectors) * per;
+}
 
 void read_to_ee(std::uint32_t sector, std::uint32_t count, std::uint32_t dst) {
     std::vector<std::uint8_t> data(static_cast<std::size_t>(count) * disc::kSector);
@@ -78,6 +86,26 @@ void read_to_ee(std::uint32_t sector, std::uint32_t count, std::uint32_t dst) {
     ps2::watch_span(at, static_cast<std::uint32_t>(std::min<std::size_t>(data.size(), ps2::kRamSize - at)), "cdvd:read");
 }
 
+void read_ee_job(const kernel::Job &j, bool stream) {
+    using namespace kernel;
+    if (g_trace_hle) std::fprintf(stderr, "[cdvdfsv] stream write lsn %u count %u to 0x%08X\n", j.a, j.b, j.c);
+    if (cd_read_interrupted(j.d)) {
+        if (stream && g_stream_read_ret) set_ee32(g_stream_read_ret, 0);
+        sif::complete_call(0x80000595u);
+        return;
+    }
+    if (!disc::ready(j.a, j.b)) {
+        schedule(now() + usec_to_cycles(1000), j);
+        return;
+    }
+    read_to_ee(j.a, j.b, j.c);
+    if (stream) {
+        g_stream_pos += j.b;
+        if (g_stream_read_ret) set_ee32(g_stream_read_ret, j.b);
+    }
+    sif::complete_call(0x80000595u);
+}
+
 }
 
 void install_cdvdfsv() {
@@ -85,17 +113,15 @@ void install_cdvdfsv() {
     g_stream_pos = 0;
     g_stream_buffer = 0;
     g_stream_banks = 0;
-    register_job(kJobFsvRead, [](const Job &j) {
-        if (g_trace_hle) std::fprintf(stderr, "[cdvdfsv] stream write lsn %u count %u to 0x%08X\n", j.a, j.b, j.c);
-        if (!disc::ready(j.a, j.b)) {
-            schedule(now() + usec_to_cycles(1000), j);
-            return;
-        }
-        read_to_ee(j.a, j.b, j.c);
-        sif::complete_call(0x80000595u);
-    });
+    g_stream_read_ret = 0;
+    register_job(kJobFsvRead, [](const Job &j) { read_ee_job(j, false); });
+    register_job(kJobFsvStreamRead, [](const Job &j) { read_ee_job(j, true); });
     register_job(kJobFsvComplete, [](const Job &) { sif::complete_call(0x80000595u); });
     register_job(kJobFsvIopRead, [](const Job &j) {
+        if (cd_read_interrupted(j.d)) {
+            sif::complete_call(0x80000595u);
+            return;
+        }
         if (!disc::ready(j.a, j.b)) {
             schedule(now() + usec_to_cycles(1000), j);
             return;
@@ -104,6 +130,15 @@ void install_cdvdfsv() {
         disc::read(j.a, j.b, data.data());
         for (std::size_t i = 0; i < data.size(); ++i) write8(j.c + static_cast<std::uint32_t>(i), data[i]);
         sif::complete_call(0x80000595u);
+    });
+    register_job(kJobFsvReady, [](const Job &j) {
+        const std::uint64_t deadline = static_cast<std::uint64_t>(j.b) | (static_cast<std::uint64_t>(j.c) << 32);
+        if (cd_disk_ready() != 2 && now() < deadline) {
+            schedule(now() + usec_to_cycles(1000), j);
+            return;
+        }
+        set_ee32(j.d, cd_disk_ready() == 2 ? 2u : 6u);
+        sif::complete_call(j.a);
     });
     sif::register_hle_server(0x80000592u, [](std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t ret, std::uint32_t ret_size) {
         if (ret_size >= 16) set_ee32(ret + 12, 0xFF);
@@ -127,10 +162,17 @@ void install_cdvdfsv() {
             clock[7] = bcd(tm->tm_year % 100);
             break;
         }
-        case 0x03: set_ee32(ret, 0x14); break;
-        case 0x04: set_ee32(ret, 0); break;
-        case 0x05: set_ee32(ret, 1); set_ee32(ret + 4, 0); break;
-        case 0x0C: set_ee32(ret, g_streaming ? 0x12u : 0x0Au); break;
+        case 0x03: set_ee32(ret, cd_disk_type()); break;
+        case 0x04: set_ee32(ret, cd_error()); break;
+        case 0x05: set_ee32(ret, cd_tray_req(ee32(args))); set_ee32(ret + 4, cd_tray_open() ? 1u : 0u); break;
+        case 0x0C: {
+            // the drive's status (cdvd.cpp cd_status). Closed with a disc mounted, an IOP read in flight (READ) answers PAUSE
+            // like the idle drive, or SEEK while a stream is on; SHELL_OPEN/SPIN/STOP pass through
+            const std::uint32_t status = cd_status();
+            const bool mounted = status == 0x06u || status == 0x0Au;
+            set_ee32(ret, mounted ? (g_streaming ? 0x12u : 0x0Au) : status);
+            break;
+        }
         case 0x16: set_ee32(ret, 1); break;
         case 0x22: set_ee32(ret, 1); break;
         case 0x27:
@@ -153,9 +195,10 @@ void install_cdvdfsv() {
         switch (method) {
         case 0x01:
             if (ret_size >= 4) set_ee32(ret, 0);
+            if (!cd_read_start()) return true;
             count = ee_sectors(dst, count);
             disc::ready(sector, count);
-            schedule(now() + delay(count), Job{kJobFsvRead, sector, count, dst});
+            schedule(now() + delay(count), Job{kJobFsvRead, sector, count, dst, disc::generation()});
             return false;
         case 0x04: set_ee32(ret, 1); return true;
         case 0x05: return true;
@@ -166,14 +209,20 @@ void install_cdvdfsv() {
             const std::uint32_t cmd = ee32(args + 12);
             if (g_trace_hle) std::fprintf(stderr, "[cdvdfsv] stream cmd %u (pos %u)\n", cmd, g_stream_pos);
             switch (cmd) {
-            case 1: g_stream_pos = sector; g_streaming = true; set_ee32(ret, 1); return true;
+            case 1:
+                if (!cd_read_start()) { set_ee32(ret, 0); return true; }
+                g_stream_pos = sector;
+                g_streaming = true;
+                set_ee32(ret, 1);
+                return true;
             case 2: {
+                if (!cd_read_start()) { set_ee32(ret, 0); return true; }
                 count = ee_sectors(dst, count);
                 const std::uint32_t pos = g_stream_pos;
-                g_stream_pos += count;
-                set_ee32(ret, count);
+                set_ee32(ret, 0);
+                g_stream_read_ret = ret;
                 disc::ready(pos, count);
-                schedule(now() + delay(count), Job{kJobFsvRead, pos, count, dst});
+                schedule(now() + delay(count), Job{kJobFsvStreamRead, pos, count, dst, disc::generation()});
                 return false;
             }
             case 3: g_streaming = false; set_ee32(ret, 1); return true;
@@ -182,17 +231,18 @@ void install_cdvdfsv() {
             // sceCdStStat: how many sectors the stream buffer holds now (ps2sdk cdvdstm.c, command 6: the filled banks times the sectors
             // per bank). The disc is always ahead here, so a started stream has its buffer full, a stopped one nothing.
             // This used to answer the lbn field of the call, which is 0, so a game waiting for data in the buffer waited for ever.
-            case 6: set_ee32(ret, g_streaming ? stream_full() : 0u); return true;
+            case 6: set_ee32(ret, g_streaming && cd_disk_ready() == 2 ? stream_full() : 0u); return true;
             default: set_ee32(ret, 1); return true;
             }
         }
         case 0x0D:
             if (ret_size >= 4) set_ee32(ret, 0);
+            if (!cd_read_start()) return true;
             count = iop_sectors(dst, count);
             disc::ready(sector, count);
-            schedule(now() + delay(count), Job{kJobFsvIopRead, sector, count, dst});
+            schedule(now() + delay(count), Job{kJobFsvIopRead, sector, count, dst, disc::generation()});
             return false;
-        case 0x0E: set_ee32(ret, 2); return true;
+        case 0x0E: set_ee32(ret, cd_disk_ready()); return true;
         default:
             std::fprintf(stderr, "[cdvdfsv] N command 0x%X\n", method);
             set_ee32(ret, 1);
@@ -217,12 +267,24 @@ void install_cdvdfsv() {
         set_ee32(ret, entry ? 1u : 0u);
         return true;
     });
-    const auto ready = [](std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t ret, std::uint32_t) {
-        set_ee32(ret, 2);
-        return true;
+    const auto ready = [](std::uint32_t server) {
+        return [server](std::uint32_t, std::uint32_t args, std::uint32_t, std::uint32_t ret, std::uint32_t) {
+            if (ee32(args) != 0 || cd_disk_ready() == 2) {
+                set_ee32(ret, cd_disk_ready());
+                return true;
+            }
+            const std::uint64_t deadline = now() + usec_to_cycles(static_cast<std::uint64_t>(cd_ready_timeout_ms()) * 1000);
+            if (deadline <= now()) {
+                set_ee32(ret, 6);
+                return true;
+            }
+            schedule(now() + usec_to_cycles(1000),
+                     Job{kJobFsvReady, server, static_cast<std::uint32_t>(deadline), static_cast<std::uint32_t>(deadline >> 32), ret});
+            return false;
+        };
     };
-    sif::register_hle_server(0x8000059Au, ready);
-    sif::register_hle_server(0x8000059Cu, ready);
+    sif::register_hle_server(0x8000059Au, ready(0x8000059Au));
+    sif::register_hle_server(0x8000059Cu, ready(0x8000059Cu));
 }
 
 }
@@ -233,6 +295,8 @@ void cdvdfsv_state(ps2::state::Stream &s) {
     s.tag("cdvdfsv");
     s.pod(g_streaming);
     s.pod(g_stream_pos);
+    if (s.version() >= 11) s.pod(g_stream_read_ret);
+    else if (s.loading()) g_stream_read_ret = 0;
 }
 
 }

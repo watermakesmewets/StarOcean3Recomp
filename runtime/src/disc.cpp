@@ -32,6 +32,31 @@ std::map<std::string, Entry> g_index1;
 bool g_walking_layer1 = false;
 bool g_indexed = false;  // the reads while the file system is being read are not the game's
 
+Tray g_tray = Tray::closed;
+int g_detect_left = 0;
+constexpr int kDetectFrames = 30;  // vblanks after the tray closes before the drive reports the final disc type
+std::string g_path;
+std::uint32_t g_generation = 0;
+
+// The image, whatever the tray: what read is when the tray is closed, and what mounting an image reads its file system with.
+bool raw_read(std::uint32_t sector, std::uint32_t count, void *out);
+
+void clear_image() {
+    g_reader = {};
+    g_probe = {};
+    if (g_file) {
+        std::fclose(g_file);
+        g_file = nullptr;
+    }
+    g_size = 0;
+    g_layer1 = 0;
+    g_index.clear();
+    g_index1.clear();
+    g_walking_layer1 = false;
+    g_indexed = false;
+    g_path.clear();
+}
+
 std::uint32_t u32(const std::uint8_t *p) {
     std::uint32_t v;
     std::memcpy(&v, p, 4);
@@ -58,7 +83,7 @@ void walk(std::uint32_t base, std::uint32_t lba, std::uint32_t size, const std::
     if (!seen.insert(std::uint64_t{base} + lba).second) return;
     if (size > kMaxDirectory) return damaged(prefix, base + lba, "too large");
     std::vector<std::uint8_t> data((size + kSector - 1) / kSector * kSector);
-    if (!read(base + lba, static_cast<std::uint32_t>(data.size() / kSector), data.data())) return;
+    if (!raw_read(base + lba, static_cast<std::uint32_t>(data.size() / kSector), data.data())) return;
     std::size_t off = 0;
     while (off < size) {
         const std::uint8_t length = data[off];
@@ -94,12 +119,12 @@ void walk(std::uint32_t base, std::uint32_t lba, std::uint32_t size, const std::
 
 void index_layer(std::uint32_t pvd_sector, std::uint32_t base) {
     std::uint8_t pvd[kSector];
-    if (!read(pvd_sector, 1, pvd) || std::memcmp(pvd, "\x01" "CD001", 6) != 0) return;
+    if (!raw_read(pvd_sector, 1, pvd) || std::memcmp(pvd, "\x01" "CD001", 6) != 0) return;
     const std::uint32_t root_lba = u32(pvd + 158);
     std::uint32_t root_size = u32(pvd + 166);
     if (root_size < 34) {
         std::uint8_t sec[kSector];
-        if (read(base + root_lba, 1, sec) && sec[0] >= 34 && u32(sec + 2) == root_lba)
+        if (raw_read(base + root_lba, 1, sec) && sec[0] >= 34 && u32(sec + 2) == root_lba)
             root_size = u32(sec + 10);
     }
     std::set<std::uint64_t> seen;
@@ -151,17 +176,18 @@ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe prob
     g_reader = std::move(reader);
     g_probe = std::move(probe);
     g_size = size;
+    g_path = name;
     g_layer1 = 0;  // a second image without a second layer must not keep the first one's
     g_index.clear();
     g_index1.clear();
     g_indexed = false;
     index_layer(16, 0);
     std::uint8_t pvd[kSector];
-    read(16, 1, pvd);
+    raw_read(16, 1, pvd);
     const std::uint32_t layer0 = u32(pvd + 80);
     for (std::uint32_t s = layer0; s < layer0 + 64 && static_cast<std::uint64_t>(s) * kSector < g_size; ++s) {
         std::uint8_t probe[kSector];
-        if (read(s, 1, probe) && std::memcmp(probe, "\x01" "CD001", 6) == 0) {
+        if (raw_read(s, 1, probe) && std::memcmp(probe, "\x01" "CD001", 6) == 0) {
             g_layer1 = s - 16;
             g_walking_layer1 = true;
             index_layer(s, g_layer1);
@@ -172,13 +198,16 @@ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe prob
     std::fprintf(stderr, "[disc] %s: %zu files, %llu sectors, layer 1 at %u\n", name.c_str(), g_index.size(),
                  static_cast<unsigned long long>(g_size / kSector), g_layer1);
     g_indexed = true;
+    ++g_generation;
     if (!os::env("PS2_DISC_CHECK").empty()) self_check();
     return true;
 }
 
 bool is_open() { return static_cast<bool>(g_reader); }
 
-bool read(std::uint32_t sector, std::uint32_t count, void *out) {
+namespace {
+
+bool raw_read(std::uint32_t sector, std::uint32_t count, void *out) {
     if (!g_reader) return false;
     const cost::Timer time_it(cost::kDisc);
     const std::size_t want = static_cast<std::size_t>(count) * kSector;
@@ -202,6 +231,20 @@ bool read(std::uint32_t sector, std::uint32_t count, void *out) {
     return got > 0 || !count;
 }
 
+}
+
+// A read while the tray is open or the disc is still being detected is not delivered: it comes back as a short read (all
+// zeroes, false). CDVD jobs turn that into OPENS/NORDY/NODISC, or TRMOPN when their medium generation changed.
+bool read(std::uint32_t sector, std::uint32_t count, void *out) {
+    if (g_tray == Tray::closed) return raw_read(sector, count, out);
+    std::memset(out, 0, static_cast<std::size_t>(count) * kSector);
+    static std::uint32_t refused = 0;
+    if (count && refused++ < 20)
+        std::fprintf(stderr, "[disc] read of %u sectors at %u with the tray %s: not delivered\n", count, sector,
+                     g_tray == Tray::open ? "open" : "detecting the disc");
+    return false;
+}
+
 namespace {
 
 // FNV-1a of one sector, to compare with the same sector read by another program (scripts/disc.py reads the image with
@@ -209,7 +252,7 @@ namespace {
 // would get wrong.
 std::uint64_t checksum(std::uint32_t sector) {
     std::uint8_t data[kSector];
-    read(sector, 1, data);
+    raw_read(sector, 1, data);
     std::uint64_t h = 0xCBF29CE484222325ull;
     for (const std::uint8_t b : data) h = (h ^ b) * 0x100000001B3ull;
     return h;
@@ -246,13 +289,17 @@ std::string index_key(const std::string &raw) {
 }
 }
 
+// With the tray open or the disc still being detected there is no file system to look things up in: nothing is found, as on
+// the console (sceCdSearchFile returns 0 while the drive has no disc).
 std::optional<Entry> find(const std::string &raw) {
+    if (g_tray != Tray::closed) return std::nullopt;
     auto it = g_index.find(index_key(raw));
     if (it == g_index.end()) return std::nullopt;
     return it->second;
 }
 
 std::optional<Entry> find(const std::string &raw, int layer) {
+    if (g_tray != Tray::closed) return std::nullopt;
     if (layer != 0) {
         const auto it = g_index1.find(index_key(raw));
         if (it != g_index1.end()) return it->second;
@@ -332,6 +379,65 @@ bool read_boot_elf(std::string &program, std::vector<std::uint8_t> &elf, std::st
     why = "SYSTEM.CNF does not name a BOOT2 program";
     return false;
 }
+
+void open_tray() { set_tray(Tray::open); }
+
+void eject() {
+    const std::string out = g_path;  // read before clear_image() drops it
+    open_tray();
+    ++g_generation;
+    if (!out.empty()) std::fprintf(stderr, "[disc] %s taken out\n", out.c_str());
+    clear_image();
+}
+
+void close_tray() { set_tray(Tray::detecting); }
+
+void set_tray(Tray tray) {
+    if (tray == g_tray) return;
+    g_tray = tray;
+    g_detect_left = tray == Tray::detecting ? kDetectFrames : 0;
+    ++g_generation;
+    if (tray == Tray::open) {
+        std::fprintf(stderr, "[disc] tray open\n");
+    } else if (tray == Tray::detecting) {
+        if (g_path.empty()) std::fprintf(stderr, "[disc] tray closed with no disc: detecting\n");
+        else std::fprintf(stderr, "[disc] tray closed on %s: detecting the disc\n", g_path.c_str());
+    }
+}
+
+void restore_tray(Tray tray, int detection_frames, std::uint32_t generation) {
+    g_tray = tray;
+    g_detect_left = tray == Tray::detecting ? detection_frames : 0;
+    g_generation = generation;
+}
+
+bool insert(const std::string &path) {
+    const Tray before = g_tray;
+    g_tray = Tray::closed;  // mounting the image reads its file system
+    const bool opened = open(path);
+    g_tray = before;
+    if (!opened) {
+        std::fprintf(stderr, "[disc] %s cannot be opened: the tray stays as it was\n", path.c_str());
+        return false;
+    }
+    g_tray = Tray::open;  // so that the tray closing below is the change that starts the detection
+    set_tray(Tray::detecting);
+    return true;
+}
+
+void tick() {
+    if (g_tray != Tray::detecting) return;
+    if (g_detect_left > 0) --g_detect_left;
+    if (g_detect_left > 0) return;
+    g_tray = Tray::closed;
+    if (g_path.empty()) std::fprintf(stderr, "[disc] tray closed with no disc\n");
+    else std::fprintf(stderr, "[disc] disc detected: %s\n", g_path.c_str());
+}
+
+Tray tray() { return g_tray; }
+const std::string &path() { return g_path; }
+std::uint32_t generation() { return g_generation; }
+int detect_left() { return g_detect_left; }
 
 std::uint32_t layer1_start() { return g_layer1; }
 std::uint64_t sector_count() { return g_size / kSector; }

@@ -1,16 +1,20 @@
 #include "kernel.hpp"
 
 #include "ps2/disc.hpp"
+#include "ps2/os.hpp"
 
 #include "ps2/state.hpp"
 #include "ps2/system.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <filesystem>
 #include <cstdlib>
 #include <ctime>
 #include <map>
 #include <memory>
+#include <stdexcept>
 
 namespace ps2::iop {
 
@@ -44,6 +48,7 @@ struct CdState {
     std::uint32_t callback = 0;
     std::uint32_t error = 0;
     std::vector<int> sync_waiters;
+    std::map<int, std::uint64_t> ready_waiters;  // sceCdDiskReady(0): thread id -> IOP-cycle deadline
     // The running read, for sceCdGetReadPos only (not in save states: after loading one, the position of a read in flight reads as 0).
     std::uint64_t read_start = 0;
     std::uint32_t read_sectors = 0;
@@ -85,8 +90,12 @@ void finish_read() {
     if (g_cd.callback) call_guest(g_cd.callback, 1);
 }
 
+// How long a read takes: a start (seek) and a time per 2 KiB sector. 400 + 250 us/sector is about a PS2 drive (8 MB/s).
+// PS2_CD_SEEK_US / PS2_CD_SECTOR_US make loads faster on a PC (a game that waits for its reads waits less).
 std::uint64_t read_cycles(std::uint32_t sectors) {
-    return usec_to_cycles(400) + static_cast<std::uint64_t>(sectors) * usec_to_cycles(250);
+    static const std::uint64_t seek = usec_to_cycles(std::getenv("PS2_CD_SEEK_US") ? std::strtoul(std::getenv("PS2_CD_SEEK_US"), nullptr, 10) : 400);
+    static const std::uint64_t per = usec_to_cycles(std::getenv("PS2_CD_SECTOR_US") ? std::strtoul(std::getenv("PS2_CD_SECTOR_US"), nullptr, 10) : 250);
+    return seek + static_cast<std::uint64_t>(sectors) * per;
 }
 
 bool start_read(std::uint32_t lsn, std::uint32_t sectors, std::uint32_t buffer, std::uint32_t mode, bool ee_memory);
@@ -129,14 +138,13 @@ std::vector<std::uint8_t> read_disc_file(const std::string &path) {
 namespace {
 
 bool start_read(std::uint32_t lsn, std::uint32_t sectors, std::uint32_t buffer, std::uint32_t, bool) {
-    if (g_cd.busy) return false;
+    if (g_cd.busy || !cd_read_start()) return false;
     sectors = iop_sectors("sceCdRead", buffer, sectors);
     g_cd.busy = true;
-    g_cd.error = 0;
     g_cd.read_start = now();
     g_cd.read_sectors = sectors;
     disc::ready(lsn, sectors);
-    schedule(now() + read_cycles(sectors), Job{kJobCdRead, lsn, sectors, buffer});
+    schedule(now() + read_cycles(sectors), Job{kJobCdRead, lsn, sectors, buffer, disc::generation()});
     return true;
 }
 
@@ -146,6 +154,10 @@ void install_cdvd() {
     g_cd = CdState{};
     g_st = StreamState{};
     register_job(kJobCdRead, [](const Job &j) {
+        if (cd_read_interrupted(j.d)) {
+            finish_read();
+            return;
+        }
         if (!disc::ready(j.a, j.b)) {
             schedule(now() + usec_to_cycles(1000), j);
             return;
@@ -155,6 +167,20 @@ void install_cdvd() {
         for (std::size_t i = 0; i < data.size(); ++i) write8(j.c + static_cast<std::uint32_t>(i), data[i]);
         finish_read();
     });
+    register_job(kJobCdReady, [](const Job &) {
+        bool woke = false;
+        for (auto it = g_cd.ready_waiters.begin(); it != g_cd.ready_waiters.end();) {
+            const std::uint32_t answer = cd_disk_ready() == 2 ? 2u : now() >= it->second ? 6u : 0u;
+            if (!answer) { ++it; continue; }
+            if (Thread *t = thread(it->first)) {
+                wake(*t, answer);
+                woke = true;
+            }
+            it = g_cd.ready_waiters.erase(it);
+        }
+        if (woke) reschedule();
+        if (!g_cd.ready_waiters.empty()) schedule(now() + usec_to_cycles(1000), Job{kJobCdReady});
+    });
     register_hle_library("cdvdman", 0x0101);
     def("cdvdman", 4, "sceCdInit", [](Cpu &c) { c.r[2] = 1; });
     def("cdvdman", 5, "sceCdStandby", [](Cpu &c) { c.r[2] = 1; });
@@ -163,7 +189,7 @@ void install_cdvd() {
         c.r[2] = start_read(arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), false) ? 1u : 0u;
     });
     def("cdvdman", 7, "sceCdSeek", [](Cpu &c) { c.r[2] = 1; });
-    def("cdvdman", 8, "sceCdGetError", [](Cpu &c) { c.r[2] = g_cd.error; });
+    def("cdvdman", 8, "sceCdGetError", [](Cpu &c) { c.r[2] = cd_error(); });
     def("cdvdman", 10, "sceCdSearchFile", [](Cpu &c) {
         const std::string name = ram_string(arg(c, 1), 256);
         const auto entry = disc::find(name);
@@ -182,9 +208,24 @@ void install_cdvd() {
         g_cd.sync_waiters.push_back(current()->id);
         block(c, kWaitHle, 0);
     });
-    def("cdvdman", 12, "sceCdGetDiskType", [](Cpu &c) { c.r[2] = 0x14; });
-    def("cdvdman", 13, "sceCdDiskReady", [](Cpu &c) { c.r[2] = 2; });
-    def("cdvdman", 14, "sceCdTrayReq", [](Cpu &c) { if (arg(c, 1)) write32(arg(c, 1), 0); c.r[2] = 1; });
+    // The drive's answers follow the tray (disc.hpp): NODISC while open, DETCT then DETCTDVDS/DETCTDVDD while spinning,
+    // and PS2DVD when ready (or NODISC/STOP when a closed tray is empty).
+    def("cdvdman", 12, "sceCdGetDiskType", [](Cpu &c) { c.r[2] = cd_disk_type(); });
+    def("cdvdman", 13, "sceCdDiskReady", [](Cpu &c) {
+        if (arg(c, 0) != 0 || cd_disk_ready() == 2) { c.r[2] = cd_disk_ready(); return; }
+        Thread *t = current();
+        const std::uint64_t deadline = now() + usec_to_cycles(static_cast<std::uint64_t>(cd_ready_timeout_ms()) * 1000);
+        if (!t || in_interrupt() || deadline <= now()) { c.r[2] = 6; return; }
+        const bool first = g_cd.ready_waiters.empty();
+        g_cd.ready_waiters[t->id] = deadline;
+        c.r[2] = 6;
+        block(c, kWaitHle, 0);
+        if (first) schedule(now() + usec_to_cycles(1000), Job{kJobCdReady});
+    });
+    def("cdvdman", 14, "sceCdTrayReq", [](Cpu &c) {  // (mode 0 = open, 1 = close, 2 = check; *traychk = 1 when the tray is open)
+        c.r[2] = cd_tray_req(arg(c, 0));
+        if (arg(c, 1)) write32(arg(c, 1), cd_tray_open() ? 1u : 0u);
+    });
     def("cdvdman", 15, "sceCdStop", [](Cpu &c) { c.r[2] = 1; });
     def("cdvdman", 22, "sceCdRI", [](Cpu &c) {
         for (std::uint32_t i = 0; i < 8; ++i) write8(arg(c, 0) + i, 0);
@@ -219,7 +260,7 @@ void install_cdvd() {
         c.r[2] = 0;
         switch (code) {
         case 0xFFFFFFFFu: case 0: case 1: case 2:  // the last error goes to *param; codes 0 to 2 also set the stream flag, -1 reads it
-            if (param) write32(param, g_cd.error & 0xFF);
+            if (param) write32(param, cd_error() & 0xFF);
             if (code != 0xFFFFFFFFu) g_cd.stream_flag = code;
             c.r[2] = g_cd.stream_flag;
             break;
@@ -262,7 +303,7 @@ void install_cdvd() {
         if (arg(c, 1)) write32(arg(c, 1), 0);
         c.r[2] = 1;
     });
-    def("cdvdman", 28, "sceCdStatus", [](Cpu &c) { c.r[2] = g_cd.busy ? 0x06u : 0x0Au; });
+    def("cdvdman", 28, "sceCdStatus", [](Cpu &c) { c.r[2] = cd_status(); });
     def("cdvdman", 37, "sceCdCallback", [](Cpu &c) { c.r[2] = g_cd.callback; g_cd.callback = arg(c, 0); });
     def("cdvdman", 38, "sceCdPause", [](Cpu &c) { c.r[2] = 1; });
     def("cdvdman", 39, "sceCdBreak", [](Cpu &c) { c.r[2] = 1; });
@@ -280,8 +321,10 @@ void install_cdvd() {
         const std::uint32_t dst = arg(c, 1), error = arg(c, 3);
         const std::uint32_t sectors = iop_sectors("sceCdStRead", dst, arg(c, 0));
         if (trace_cd()) std::fprintf(stderr, "[cd] StRead %u sectors from %u to 0x%08X mode %u\n", sectors, g_st.position, dst, arg(c, 2));
-        if (error) write32(error, 0);
-        if (!g_st.active || sectors == 0 || (dst & 0x1FFFFFFFu) >= kRamSize) { c.r[2] = 0; return; }
+        const std::uint32_t medium_error = cd_medium_error();
+        if (medium_error) cd_read_start();
+        if (error) write32(error, medium_error);
+        if (!g_st.active || sectors == 0 || (dst & 0x1FFFFFFFu) >= kRamSize || medium_error) { c.r[2] = 0; return; }
         std::vector<std::uint8_t> data(static_cast<std::size_t>(sectors) * disc::kSector);
         disc::read(g_st.position, sectors, data.data());
         for (std::size_t i = 0; i < data.size(); ++i) write8(dst + static_cast<std::uint32_t>(i), data[i]);
@@ -296,13 +339,14 @@ void install_cdvd() {
     });
     def("cdvdman", 59, "sceCdStStart", [](Cpu &c) {
         if (trace_cd()) std::fprintf(stderr, "[cd] StStart %u (was at %u)\n", arg(c, 0), g_st.position);
+        if (!cd_read_start()) { c.r[2] = 0; return; }
         g_st.position = arg(c, 0);
         g_st.active = true;
         disc::ready(g_st.position, g_st.buffer_sectors ? g_st.buffer_sectors : 16u);
         c.r[2] = 1;
     });
     def("cdvdman", 60, "sceCdStStat", [](Cpu &c) {
-        c.r[2] = g_st.active ? g_st.buffer_sectors : 0u;
+        c.r[2] = g_st.active && cd_disk_ready() == 2 ? g_st.buffer_sectors : 0u;
         if (trace_cd()) std::fprintf(stderr, "[cd] StStat -> %u (position %u)\n", c.r[2], g_st.position);
     });
     def("cdvdman", 61, "sceCdStStop", [](Cpu &c) {
@@ -330,6 +374,69 @@ void install_cdvd() {
 
 bool cd_busy() { return g_cd.busy; }
 
+// What the drive says about the disc and the tray, for cdvdman's IOP functions and for cdvdfsv's EE commands (the same drive).
+std::uint32_t cd_disk_type() {
+    switch (disc::tray()) {
+    case disc::Tray::open: return 0x00;
+    case disc::Tray::detecting:
+        if (disc::detect_left() > 24) return 0x01;  // the first six vblanks: CDVD_TYPE_DETCT
+        return disc::layer1_start() ? 0x04u : 0x03u;  // CDVD_TYPE_DETCTDVDD / DETCTDVDS
+    case disc::Tray::closed: return disc::is_open() ? 0x14u : 0x00u;
+    }
+    return 0x00;
+}
+
+std::uint32_t cd_disk_ready() { return disc::tray() == disc::Tray::closed && disc::is_open() ? 2u : 6u; }
+
+std::uint32_t cd_status() {
+    switch (disc::tray()) {
+    case disc::Tray::open: return 0x01;
+    case disc::Tray::detecting: return 0x02;
+    case disc::Tray::closed:
+        if (!disc::is_open()) return 0x00;  // CDVD_STAT_STOP
+        return g_cd.busy ? 0x06u : 0x0Au;
+    }
+    return 0x00;
+}
+
+std::uint32_t cd_tray_req(std::uint32_t param) {  // sceCdTrayReq's mode: 0 opens the tray, 1 closes it; the answer is 1
+    if (param == 0) disc::open_tray();
+    else if (param == 1) disc::close_tray();
+    return 1;
+}
+
+bool cd_tray_open() { return disc::tray() == disc::Tray::open; }
+
+std::uint32_t cd_medium_error() {
+    if (disc::tray() == disc::Tray::open) return 0x11;       // CDVD_ERR_OPENS
+    if (disc::tray() == disc::Tray::detecting) return 0x13;  // CDVD_ERR_NORDY
+    return disc::is_open() ? 0u : 0x12u;                     // CDVD_ERR_NODISC
+}
+
+bool cd_read_start() {
+    g_cd.error = cd_medium_error();
+    return g_cd.error == 0;
+}
+
+bool cd_read_interrupted(std::uint32_t generation) {
+    g_cd.error = generation != disc::generation() ? 0x31u : cd_medium_error();  // TRMOPN when the medium changed under the read
+    return g_cd.error != 0;
+}
+
+std::uint32_t cd_error() {
+    if (g_cd.error == 0x31) return g_cd.error;  // an interrupted read reports TRMOPN even while the tray is still open
+    if (disc::tray() != disc::Tray::closed) return cd_medium_error();
+    return g_cd.error;
+}
+
+std::uint32_t cd_ready_timeout_ms() { return static_cast<std::uint32_t>(std::max(g_cd.sync_timeout, 0)); }
+
+void cd_tick() {
+    if (disc::tray() != disc::Tray::closed) return;
+    if (g_cd.error == 0x11 || g_cd.error == 0x12 || g_cd.error == 0x13 || g_cd.error == 0x31)
+        g_cd.error = disc::is_open() ? 0u : 0x12u;
+}
+
 }
 
 std::int32_t load_module(const std::string &path, const std::string &args, std::function<void(int, int)> done) {
@@ -351,6 +458,64 @@ std::int32_t load_module(const std::string &path, const std::string &args, std::
 
 namespace ps2::iop::kernel {
 
+namespace {
+
+// A save state keeps the disc as a full path: one written while the run's folder made "games/so3/disc.iso" meaningful must still
+// load from another folder (the launcher starts in the worktree, scripts elsewhere).
+std::string full_disc_path(const std::string &p) {
+    if (p.empty()) return p;
+    std::error_code error;
+    const std::filesystem::path a = std::filesystem::absolute(os::path(p), error);
+    return error ? p : os::utf8(a.lexically_normal());
+}
+
+bool same_disc_file(const std::string &a, const std::string &b) {
+    if (a.empty() || b.empty()) return a == b;
+    if (a == b) return true;
+    std::error_code error;
+    const auto pa = std::filesystem::absolute(os::path(a), error).lexically_normal();
+    const auto pb = std::filesystem::absolute(os::path(b), error).lexically_normal();
+    if (!error && pa == pb) return true;
+    return std::filesystem::equivalent(pa, pb, error) && !error;  // the same image under another name or case
+}
+
+// The disc a loaded state asks for: its path when that still exists, else this run's boot or second disc with the same file name
+// (an older state with a relative path, or images moved to another folder).
+std::string state_disc(const std::string &stored) {
+    std::error_code error;
+    if (stored.empty() || std::filesystem::exists(os::path(stored), error)) return stored;
+    const auto lower = [](std::string t) {
+        for (char &c : t) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return t;
+    };
+    const std::string name = lower(os::utf8(os::path(stored).filename()));
+    for (const std::string *candidate : {&g_options.disc_path, &g_options.disc2_path})
+        if (!candidate->empty() && lower(os::utf8(os::path(*candidate).filename())) == name) {
+            std::fprintf(stderr, "[cdvd] state disc %s not found, using %s (same file name)\n", stored.c_str(), candidate->c_str());
+            return *candidate;
+        }
+    // A state made on another PC names its discs differently ("disc2.iso" there, "... (Disc 2).iso" here): match by the disc number
+    // in the name ("disc2", "disc 2", "(disc 2)"; a name without one is disc 1).
+    const auto disc_number = [](const std::string &n) {
+        const auto at = n.find("disc");
+        if (at == std::string::npos) return 1;
+        for (std::size_t i = at + 4; i < n.size() && i < at + 8; ++i) {
+            if (std::isdigit(static_cast<unsigned char>(n[i]))) return n[i] - '0';
+            if (n[i] != ' ' && n[i] != '_' && n[i] != '-' && n[i] != '(') break;
+        }
+        return 1;
+    };
+    const int want = disc_number(name);
+    for (const std::string *candidate : {&g_options.disc_path, &g_options.disc2_path})
+        if (!candidate->empty() && disc_number(lower(os::utf8(os::path(*candidate).filename()))) == want) {
+            std::fprintf(stderr, "[cdvd] state disc %s not found, using %s (disc %d)\n", stored.c_str(), candidate->c_str(), want);
+            return *candidate;
+        }
+    return stored;
+}
+
+}  // namespace
+
 void cdvd_state(ps2::state::Stream &s) {
     s.tag("cdvd");
     s.pod(g_cd.busy);
@@ -358,6 +523,39 @@ void cdvd_state(ps2::state::Stream &s) {
     s.pod(g_cd.error);
     s.vec(g_cd.sync_waiters);
     if (s.version() >= 6) s.pod(g_st);
+    if (s.version() >= 11) s.map(g_cd.ready_waiters);
+    else if (s.loading()) g_cd.ready_waiters.clear();
+    if (s.version() < 11) {
+        if (s.loading()) {
+            if (disc::path() != g_options.disc_path) {
+                if (g_options.disc_path.empty()) disc::eject();
+                else if (!disc::open(g_options.disc_path)) throw std::runtime_error("the boot disc of this state could not be opened: " + g_options.disc_path);
+            }
+            disc::restore_tray(disc::Tray::closed, 0, 0);  // jobs in older states predate generations and have Job::d == 0
+            cd_tick();
+        }
+        return;
+    }
+    s.tag("disc");
+    std::string path = s.loading() ? std::string() : full_disc_path(disc::path());
+    std::uint8_t tray = static_cast<std::uint8_t>(disc::tray());
+    std::int32_t detect_left = disc::detect_left();
+    std::uint32_t generation = disc::generation();
+    s.str(path);
+    s.pod(tray);
+    s.pod(detect_left);
+    s.pod(generation);
+    if (!s.loading()) return;
+    if (tray > static_cast<std::uint8_t>(disc::Tray::detecting)) throw std::runtime_error("invalid tray state in save state");
+    if (detect_left < 0 || detect_left > 30 || (tray != static_cast<std::uint8_t>(disc::Tray::detecting) && detect_left != 0))
+        throw std::runtime_error("invalid disc detection countdown in save state");
+    path = state_disc(path);
+    if (!same_disc_file(path, disc::path())) {
+        if (path.empty()) disc::eject();
+        else if (!disc::open(path)) throw std::runtime_error("the disc of this state could not be opened: " + path);
+    }
+    disc::restore_tray(static_cast<disc::Tray>(tray), detect_left, generation);
+    cd_tick();
 }
 
 }

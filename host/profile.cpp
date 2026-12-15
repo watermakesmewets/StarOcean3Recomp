@@ -28,14 +28,24 @@ std::uint64_t g_from = 0;
 
 void sample(int, siginfo_t *, void *context) {
     const auto *uc = static_cast<const ucontext_t *>(context);
+#if defined(__aarch64__)
+    const std::uintptr_t pc = static_cast<std::uintptr_t>(uc->uc_mcontext.pc);
+#else
     const std::uintptr_t pc = static_cast<std::uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
+#endif
     ++g_samples;
     const std::uintptr_t offset = (pc - g_base) >> 4;
     if (pc >= g_base && offset < kSlots) {
         ++g_hits[offset];
         return;
     }
+#if defined(__aarch64__)
+    // ARM64 keeps the return address in x30 (the link register): right for a leaf function, the usual case outside the program
+    // (a libc or driver routine called from it); a function that has called another since may hold a newer one
+    const std::uintptr_t caller = static_cast<std::uintptr_t>(uc->uc_mcontext.regs[30]);
+#else
     const std::uintptr_t caller = *reinterpret_cast<const std::uintptr_t *>(uc->uc_mcontext.gregs[REG_RSP]);
+#endif
     const std::uintptr_t coff = (caller - g_base) >> 4;
     if (caller >= g_base && coff < kSlots) ++g_caller_hits[coff];
     const std::uintptr_t key = pc >> 4;

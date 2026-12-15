@@ -70,7 +70,7 @@ inline std::vector<Case> cases() {
         {iaddiu(4, 0, 5), kUnop | kEnd},                // 5  the target
         {iaddiu(5, 0, 6), kUnop},                       // 6
     }, 5});
-    // a branch with a branch in its delay slot: the compiled code gives the first of them to the interpreter, at its address
+    // a branch with a branch in its delay slot: both outstanding branches retain their own target and timing
     c.push_back({"double branch", {
         {iaddiu(1, 0, 1), kUnop},                       // 0
         kNop,                                           // 1  (a VI written just before a branch reads it late: keep that out of this case)

@@ -35,8 +35,8 @@ std::set<std::uint32_t> dynamic_sites(const Links &links);
 std::vector<std::uint32_t> window_entries(const Image &image, const Program &program, std::uint32_t base, std::uint32_t size);
 
 // A window image is served only while every word of it the game runs as code is in place, so the checks are all the translated code
-// words: the game writes the window's data freely, and a change any translation covers is a different image and a call into it must
-// pick the other module.
+// words except weak entry heads carried separately as soft checks: the game writes the window's data freely, and a change any
+// translation covers is a different image and a call into it must pick the other module.
 std::vector<std::pair<std::uint32_t, std::uint32_t>> checks_for_window(const Snr2Module &o, const Program &program);
 
 // For an image with data between its code (a program the game reads into memory as one piece): the checks are only the first words
@@ -55,10 +55,17 @@ HeadChecks entry_head_checks(const Snr2Module &o, const Program &program);
 // ---------------------------------------------------------------------------------------------------------------- capturing
 
 // The code windows of an executable (what scripts/windows.py list prints): an executable LOAD segment with no file contents is a
-// window the game unpacks different code into as it goes. Each is 16 KiB aligned; a second window in the same unit moves up.
+// window the game unpacks different code into as it goes. All declarations at one aligned base share one window.
 inline constexpr std::uint32_t kWindowUnit = 0x4000;
 inline constexpr std::uint32_t kWindowCap = 0x40000;
 std::vector<std::uint32_t> code_windows(const std::vector<std::uint8_t> &elf);
+
+struct WindowLimits {
+    std::size_t per_base = 8;
+    std::size_t total = 32;
+    std::uint64_t bytes = 16u << 20;
+};
+WindowLimits window_limits(const std::vector<std::uint8_t> &elf);
 
 // Every segment that has contents in the file, code or data: {address, size in memory}. Memory the game loads code into does not overlap them.
 std::vector<std::pair<std::uint32_t, std::uint32_t>> file_segments(const std::vector<std::uint8_t> &elf);

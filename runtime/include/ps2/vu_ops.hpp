@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <set>
 #include <vector>
 
 #define PS2_VU_INLINE inline __attribute__((always_inline))
@@ -97,7 +98,7 @@ inline bool is_branch(std::uint32_t lo) {
     const std::uint32_t op = lower_major(lo);
     return op == 0x20 || op == 0x21 || op == 0x24 || op == 0x25 || (op >= 0x28 && op <= 0x2F && op != 0x2A && op != 0x2B);
 }
-// A branch whose delay slot holds another branch: the compiled and the Wasm code leave it to the interpreter (upstream c243416).
+// A branch whose delay slot holds another branch: the Wasm code leaves it to the interpreter.
 inline bool branch_in_delay_slot(const std::uint8_t *code, std::uint32_t mask, std::uint32_t pc) {
     std::uint32_t lo, hi, next_lo, next_hi;
     std::memcpy(&lo, code + (pc & mask), 4);
@@ -114,34 +115,113 @@ inline std::uint32_t branch_target(std::uint32_t lo, std::uint32_t pc, std::uint
     return (pc + 8u + static_cast<std::uint32_t>(imm11) * 8u) & mask;
 }
 
-inline std::vector<std::uint32_t> reachable(const std::uint8_t *code, std::uint32_t mask, std::uint32_t entry) {
-    std::vector<std::uint8_t> seen((mask + 1) / 8, 0);
-    std::vector<std::uint32_t> work{entry & mask}, out;
+constexpr std::uint32_t kNoPendingBranch = ~0u;
+struct ControlState {
+    std::uint32_t pc = 0;
+    // The branch issued by the previous executed pair. It selects the pair after this one; a branch in this pair stays outstanding.
+    std::uint32_t branch = kNoPendingBranch;
+    bool ending = false;  // this is the delay slot of an E-bit pair
+    bool operator==(const ControlState &) const = default;
+    bool operator<(const ControlState &o) const { return pc != o.pc ? pc < o.pc : branch != o.branch ? branch < o.branch : ending < o.ending; }
+};
+
+inline std::vector<ControlState> control_next(const std::uint8_t *code, std::uint32_t mask, const ControlState &state,
+                                              const std::vector<std::uint32_t> *jump_targets = nullptr) {
+    std::vector<ControlState> out;
+    if (state.ending) return out;
+    std::uint32_t lo, hi;
+    std::memcpy(&lo, code + state.pc, 4);
+    std::memcpy(&hi, code + state.pc + 4, 4);
+    ControlState next{(state.pc + 8u) & mask, !(hi & 0x80000000u) && is_branch(lo) ? state.pc : kNoPendingBranch, (hi & 0x40000000u) != 0};
+    const auto go = [&](std::uint32_t pc) {
+        next.pc = pc & mask;
+        out.push_back(next);
+    };
+    if (state.branch == kNoPendingBranch) {
+        go(state.pc + 8u);
+        return out;
+    }
+    std::uint32_t branch_lo;
+    std::memcpy(&branch_lo, code + state.branch, 4);
+    if (is_jump_register(branch_lo)) {
+        if (jump_targets)
+            for (std::uint32_t target : *jump_targets) go(target);
+    } else {
+        go(branch_target(branch_lo, state.branch, mask));
+        if (!is_unconditional(branch_lo)) go(state.pc + 8u);
+    }
+    return out;
+}
+
+inline std::vector<ControlState> control_states(const std::uint8_t *code, std::uint32_t mask, std::uint32_t entry,
+                                                const std::vector<std::uint32_t> *jump_targets = nullptr) {
+    std::set<ControlState> seen;
+    std::vector<ControlState> work{{entry & mask}}, out;
     while (!work.empty()) {
-        std::uint32_t pc = work.back();
+        const ControlState state = work.back();
         work.pop_back();
-        int stop_after = -1;
-        for (int guard = 0; guard < 4096; ++guard) {
-            if (seen[pc >> 3]) break;
-            seen[pc >> 3] = 1;
-            out.push_back(pc);
-            if (stop_after == 0) break;
-            if (stop_after > 0) --stop_after;
-            std::uint32_t lo, hi;
-            std::memcpy(&lo, code + pc, 4);
-            std::memcpy(&hi, code + pc + 4, 4);
-            if (hi & 0x40000000u) stop_after = 0;
-            if (!(hi & 0x80000000u) && is_branch(lo)) {
-                if (!is_jump_register(lo)) work.push_back(branch_target(lo, pc, mask));
-                if (links(lo)) work.push_back((pc + 16u) & mask);
-                if (is_unconditional(lo) || is_jump_register(lo)) stop_after = 0;
-            }
-            pc = (pc + 8u) & mask;
+        if (!seen.insert(state).second) continue;
+        out.push_back(state);
+        std::uint32_t lo, hi;
+        std::memcpy(&lo, code + state.pc, 4);
+        std::memcpy(&hi, code + state.pc + 4, 4);
+        if (!state.ending && !(hi & 0x80000000u) && is_branch(lo)) {
+            // A direct target is also a place a program can start, without the branch before it. Keep that walk as well as the exact
+            // pending-branch edge; offline target discovery and the program key have always included it.
+            if (!is_jump_register(lo)) work.push_back(ControlState{branch_target(lo, state.pc, mask)});
+            // A call can return here through a register jump whose target is not in the code.
+            if (links(lo)) work.push_back(ControlState{(state.pc + 16u) & mask});
+        }
+        for (const ControlState &next : control_next(code, mask, state, jump_targets)) work.push_back(next);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+inline std::vector<std::uint32_t> reachable(const std::uint8_t *code, std::uint32_t mask, std::uint32_t entry) {
+    // Fast flat-bitmap path when no visited pair has a branch in its delay slot (avoids std::set on hot runtime paths like cop.cpp:91).
+    const std::size_t slots = (mask + 1u) / 8u;
+    std::uint8_t seen[2048]{};
+    struct FastItem {
+        std::uint32_t pc;
+        bool stop;  // true for E-bit delay slot or unconditional/JR delay slot (does not fall through)
+    };
+    std::vector<FastItem> work{{entry & mask, false}};
+    bool has_nested = false;
+    while (!work.empty()) {
+        const FastItem item = work.back();
+        work.pop_back();
+        const std::uint32_t idx = item.pc >> 3;
+        const std::uint8_t bit = item.stop ? 2u : 1u;
+        if (seen[idx] & bit) continue;
+        seen[idx] |= bit;
+        if (item.stop) continue;
+        std::uint32_t lo, hi;
+        std::memcpy(&lo, code + item.pc, 4);
+        std::memcpy(&hi, code + item.pc + 4, 4);
+        if (branch_in_delay_slot(code, mask, item.pc)) {
+            has_nested = true;
+            break;
+        }
+        const bool ebit = (hi & 0x40000000u) != 0;
+        const bool br = !(hi & 0x80000000u) && is_branch(lo);
+        if (br) {
+            if (!is_jump_register(lo)) work.push_back({branch_target(lo, item.pc, mask), false});
+            if (links(lo)) work.push_back({(item.pc + 16u) & mask, false});
+            work.push_back({(item.pc + 8u) & mask, ebit || is_unconditional(lo) || is_jump_register(lo)});
+        } else {
+            work.push_back({(item.pc + 8u) & mask, ebit});
         }
     }
-    std::vector<std::uint32_t> sorted(out);
-    std::sort(sorted.begin(), sorted.end());
-    return sorted;
+    std::vector<std::uint32_t> out;
+    if (!has_nested) {
+        for (std::size_t i = 0; i < slots; ++i)
+            if (seen[i]) out.push_back(static_cast<std::uint32_t>(i * 8u));
+        return out;
+    }
+    for (const ControlState &state : control_states(code, mask, entry))
+        if (out.empty() || out.back() != state.pc) out.push_back(state.pc);
+    return out;
 }
 
 inline std::uint32_t q_unit_latency(std::uint32_t lo, std::uint32_t hi) {
@@ -360,55 +440,26 @@ inline StallPlan stall_plan(const std::uint8_t *code, std::uint32_t mask, const 
     entry &= mask;
     std::vector<VfUse> use(slots);
     std::vector<std::uint32_t> lower(slots, 0), upper(slots, 0);
-    std::vector<std::uint8_t> in(slots, 0), direct(slots, 0);
     for (std::uint32_t pc : pcs) {
         const std::size_t at = pc >> 3;
         std::memcpy(&lower[at], code + pc, 4);
         std::memcpy(&upper[at], code + pc + 4, 4);
         use[at] = vf_use(lower[at], upper[at]);
-        in[at] = 1;
     }
-    direct[entry >> 3] = 1;
-    std::vector<std::uint32_t> dynamic;
-    if (jump_targets)
-        for (std::uint32_t t : *jump_targets)
-            if (in[(t & mask) >> 3]) {
-                dynamic.push_back(t & mask);
-                direct[(t & mask) >> 3] = 1;
-            }
-    for (std::uint32_t pc : pcs) {
-        const std::size_t at = pc >> 3;
-        if (!(upper[at] & 0x80000000u) && is_branch(lower[at]) && !is_jump_register(lower[at])) direct[(branch_target(lower[at], pc, mask) & mask) >> 3] = 1;
-    }
-    // What can follow an instruction: its neighbour, and when the one before it is a branch (it is a delay slot) the branch
-    // target; when that one ends the program or jumps through a register, nothing. An instruction that is also a jump
-    // target or the entry can be reached without that branch having run, so the neighbour stays possible for it.
+    std::vector<std::vector<std::uint32_t>> following(slots);
+    for (const ControlState &state : control_states(code, mask, entry, jump_targets))
+        for (const ControlState &next : control_next(code, mask, state, jump_targets)) {
+            std::vector<std::uint32_t> &to = following[state.pc >> 3];
+            if (std::find(to.begin(), to.end(), next.pc) == to.end()) to.push_back(next.pc);
+        }
     struct Next {
-        std::uint32_t pc[2];
-        unsigned n = 0;
         const std::vector<std::uint32_t> *more = nullptr;
-        unsigned size() const { return n + (more ? static_cast<unsigned>(more->size()) : 0u); }
-        std::uint32_t at(unsigned k) const { return k < n ? pc[k] : (*more)[k - n]; }
+        unsigned size() const { return more ? static_cast<unsigned>(more->size()) : 0u; }
+        std::uint32_t at(unsigned k) const { return (*more)[k]; }
     };
     const auto successors = [&](std::uint32_t pc) {
         Next s;
-        const std::uint32_t prev = (pc - 8u) & mask, after = (pc + 8u) & mask;
-        const std::size_t p = prev >> 3;
-        bool slot = false, continues = true;
-        if (in[p]) {
-            const bool lower_op = !(upper[p] & 0x80000000u);
-            if (upper[p] & 0x40000000u || (lower_op && is_jump_register(lower[p]))) {
-                slot = true;
-                continues = false;
-                if (!(upper[p] & 0x40000000u) && !dynamic.empty()) s.more = &dynamic;
-            } else if (lower_op && is_branch(lower[p])) {
-                slot = true;
-                continues = !is_unconditional(lower[p]);
-                const std::uint32_t target = branch_target(lower[p], prev, mask) & mask;
-                if (in[target >> 3]) s.pc[s.n++] = target;
-            }
-        }
-        if ((continues || (slot && direct[pc >> 3])) && in[after >> 3] && !(s.n && s.pc[0] == after)) s.pc[s.n++] = after;
+        s.more = &following[pc >> 3];
         return s;
     };
     // Which entries of the state can still make an instruction wait: the vector lanes and integer registers it or the two
@@ -545,7 +596,8 @@ inline QRead q_read_kind(const std::uint8_t *code, std::uint32_t mask, const std
     };
     pc &= mask;
     entry &= mask;
-    std::vector<std::uint8_t> in((mask + 1u) / 8u, 0), direct((mask + 1u) / 8u, 0);
+    const std::size_t slots = (mask + 1u) / 8u;
+    std::vector<std::uint8_t> in(slots, 0);
     for (std::uint32_t a : pcs) in[(a & mask) >> 3] = 1;
     if (!in[pc >> 3]) return kQDynamic;
     {
@@ -553,38 +605,14 @@ inline QRead q_read_kind(const std::uint8_t *code, std::uint32_t mask, const std
         load(pc, lo, hi);
         if (waits_q(lo, hi) || q_unit_latency(lo, hi)) return kQNew;
     }
-    // the branches of the program: target -> its delay slot, which goes on there
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> jumps;
-    direct[entry >> 3] = 1;
-    for (std::uint32_t a : pcs) {
-        std::uint32_t lo, hi;
-        load(a, lo, hi);
-        if (!(hi & 0x80000000u) && is_branch(lo) && !is_jump_register(lo)) {
-            const std::uint32_t target = branch_target(lo, a, mask);
-            direct[target >> 3] = 1;
-            if (in[((a + 8u) & mask) >> 3] && in[target >> 3]) jumps.emplace_back(target, (a + 8u) & mask);
-        }
-    }
-    // What runs just before `y` (the inverse of stall_plan's successors): the pair before it, unless that one is the delay slot of a jump or
-    // of the end and not itself a place the program can come to directly; and the delay slot of every branch to `y`.
-    const auto preds = [&](std::uint32_t y) {
-        std::vector<std::uint32_t> out;
-        const std::uint32_t x = (y - 8u) & mask, b = (y - 16u) & mask;
-        if (in[x >> 3]) {
-            bool continues = true;
-            if (in[b >> 3]) {
-                std::uint32_t lo, hi;
-                load(b, lo, hi);
-                const bool lower_op = !(hi & 0x80000000u);
-                if ((hi & 0x40000000u) || (lower_op && is_jump_register(lo))) continues = false;
-                else if (lower_op && is_branch(lo)) continues = !is_unconditional(lo);
+    std::vector<std::vector<std::uint32_t>> predecessors(slots);
+    for (const ControlState &state : control_states(code, mask, entry))
+        for (const ControlState &next : control_next(code, mask, state))
+            if (in[state.pc >> 3] && in[next.pc >> 3]) {
+                auto &v = predecessors[next.pc >> 3];
+                if (std::find(v.begin(), v.end(), state.pc) == v.end()) v.push_back(state.pc);
             }
-            if (continues || direct[x >> 3]) out.push_back(x);
-        }
-        for (const auto &[target, slot] : jumps)
-            if (target == y && std::find(out.begin(), out.end(), slot) == out.end()) out.push_back(slot);
-        return out;
-    };
+    const auto preds = [&](std::uint32_t y) { return predecessors[y >> 3]; };
     // the pairs that may run in the three cycles before the divide at `div`, oldest first; shorter where the program starts
     const auto contexts = [&](std::uint32_t div) {
         std::vector<std::vector<std::uint32_t>> out;

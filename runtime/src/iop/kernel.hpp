@@ -19,6 +19,19 @@ void libs_state(ps2::state::Stream &s);
 void cdvd_state(ps2::state::Stream &s);
 void cdvdfsv_state(ps2::state::Stream &s);
 
+// The drive's answers to the tray (cdvd.cpp): the same for cdvdman's IOP functions and cdvdfsv's EE commands.
+std::uint32_t cd_disk_type();
+std::uint32_t cd_disk_ready();
+std::uint32_t cd_status();
+std::uint32_t cd_tray_req(std::uint32_t param);
+bool cd_tray_open();
+std::uint32_t cd_error();
+std::uint32_t cd_medium_error();
+bool cd_read_start();
+bool cd_read_interrupted(std::uint32_t generation);
+std::uint32_t cd_ready_timeout_ms();
+void cd_tick();
+
 enum Status { kRun = 1, kReady = 2, kWait = 4, kSuspend = 8, kWaitSuspend = 12, kDormant = 16 };
 enum WaitKind { kWaitNone, kWaitSleep, kWaitDelay, kWaitSema, kWaitEvent, kWaitMbx, kWaitFpl, kWaitVblank, kWaitRpc, kWaitHle, kWaitVpl };
 
@@ -69,6 +82,9 @@ enum JobKind : std::uint32_t {
     kJobFsvIopRead,
     kJobSifDmaCallback,
     kJobSifReply,
+    kJobCdReady,
+    kJobFsvReady,
+    kJobFsvStreamRead,
     kJobCount
 };
 struct Job {

@@ -1,4 +1,3 @@
-const SHARPNESS: f32 = 0.14;
 // Smooth edges: how slanted an edge must be (smaller direction part / larger one) and how far along it the blend may reach.
 const EDGE_SLANT: f32 = 0.04;
 const EDGE_REACH: f32 = 6.0;
@@ -12,10 +11,15 @@ struct Blit {
     out_width: u32,
     out_height: u32,
     options: u32,
+    sharpness: f32,
+    field: u32,  // bit 0: hardware field parity; bits 8+: internal resolution scale
+    same_parity: u32,  // field n-2: motion history; field n-1 above supplies the opposite weave rows
+    reserved1: u32,
 }
 
 @group(0) @binding(0) var<storage, read> pixels: array<u32>;
 @group(0) @binding(1) var<uniform> blit: Blit;
+@group(0) @binding(2) var<storage, read_write> field_analysis: array<u32>;
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
@@ -40,7 +44,7 @@ fn texel(base: u32, x: i32, y: i32) -> vec4<f32> {
 // Three ways to enlarge the picture to the window (bit 2 below). Sharp (the default of bit 1 = 0): every PS2 pixel stays a hard square and only
 // its border blends, the way an emulator shows it. Soft (bit 1): a plain smooth blend between neighbouring pixels everywhere,
 // which is closest to what a TV did to the picture. Sharp (bit 2): see sharp_scene.
-fn sample(base: u32, uv: vec2<f32>) -> vec4<f32> {
+fn sample(uv: vec2<f32>) -> vec3<f32> {
     let size = vec2<f32>(f32(blit.width), f32(blit.height));
     let t = uv * size;
     var p: vec2<f32>;
@@ -56,15 +60,13 @@ fn sample(base: u32, uv: vec2<f32>) -> vec4<f32> {
     let f = p - origin;
     let x = i32(origin.x);
     let y = i32(origin.y);
-    let top = mix(texel(base, x, y), texel(base, x + 1, y), f.x);
-    let bottom = mix(texel(base, x, y + 1), texel(base, x + 1, y + 1), f.x);
+    let top = mix(scene_texel(x, y), scene_texel(x + 1, y), f.x);
+    let bottom = mix(scene_texel(x, y + 1), scene_texel(x + 1, y + 1), f.x);
     return mix(top, bottom, f.y);
 }
 
 fn scene(uv: vec2<f32>) -> vec3<f32> {
-    var c = sample(blit.current, uv).rgb;
-    if (blit.blend != 0u) { c = (c + sample(blit.previous, uv).rgb) * 0.5; }
-    return c;
+    return sample(uv);
 }
 
 // Catmull-Rom weights (the cubic that passes through every source pixel and has a little overshoot at edges) for the four source
@@ -138,7 +140,7 @@ fn sharp_scene(uv: vec2<f32>, edges: bool) -> vec3<f32> {
     let mn = min(min(min(n, s), min(w, e)), c);
     let mx = max(max(max(n, s), max(w, e)), c);
     let amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3<f32>(0.0001)), vec3<f32>(0.0), vec3<f32>(1.0)));
-    let k = -amp * SHARPNESS;
+    let k = -amp * clamp(blit.sharpness, 0.0, 0.20);
     let sharp = (c + (n + s + w + e) * k) / (1.0 + 4.0 * k);
     if (!edges) { return sharp; }
     // edge_aa's source pixel (the one uv falls in) is the block's (1, 1) or (2, 2) or a mix of the two per axis
@@ -161,11 +163,116 @@ fn sharp_scene(uv: vec2<f32>, edges: bool) -> vec3<f32> {
 
 fn luma(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.299, 0.587, 0.114)); }
 
+fn temporal_delta(a: vec3<f32>, b: vec3<f32>) -> f32 {
+    let d = abs(a - b);
+    return max(d.r, max(d.g, d.b));
+}
+
+var<workgroup> same_parts: array<u32, 64>;
+var<workgroup> shifted_parts: array<u32, 64>;
+var<workgroup> far_parts: array<u32, 64>;
+var<workgroup> valid_parts: array<u32, 64>;
+
+// A 16 x 16 sample grid is enough to recognize the field layout without a read-back or a full-picture pass. Only pixels
+// unchanged from field n-2 vote, so moving objects do not decide it. The four totals are rebuilt by one workgroup per present.
+@compute @workgroup_size(64)
+fn analyze(@builtin(local_invocation_index) lid: u32) {
+    var same_sum = 0u;
+    var shifted_sum = 0u;
+    var far_sum = 0u;
+    var valid = 0u;
+    for (var j = 0u; j < 4u; j = j + 1u) {
+        let i = lid * 4u + j;
+        let gx = i & 15u;
+        let gy = i >> 4u;
+        let x = i32(2u + (gx * 2u + 1u) * max(blit.width, 4u) / 32u);
+        let y = i32(2u + (gy * 2u + 1u) * max(blit.height, 4u) / 32u);
+        let c = texel(blit.current, x, y).rgb;
+        let old = texel(blit.same_parity, x, y).rgb;
+        if (temporal_delta(c, old) > 4.0 / 255.0) { continue; }
+        let p = texel(blit.previous, x, y).rgb;
+        let scale = i32(max(blit.field >> 8u, 1u));
+        let direction = select(1, -1, (blit.field & 1u) != 0u);
+        let near = texel(blit.previous, x, y + direction * scale).rgb;
+        let far = texel(blit.previous, x, y + direction * 2 * scale).rgb;
+        same_sum = same_sum + u32(temporal_delta(c, p) * 255.0 + 0.5);
+        shifted_sum = shifted_sum + u32(temporal_delta(c, near) * 255.0 + 0.5);
+        far_sum = far_sum + u32(temporal_delta(c, far) * 255.0 + 0.5);
+        valid = valid + 1u;
+    }
+    same_parts[lid] = same_sum;
+    shifted_parts[lid] = shifted_sum;
+    far_parts[lid] = far_sum;
+    valid_parts[lid] = valid;
+    workgroupBarrier();
+    for (var stride = 32u; stride != 0u; stride = stride >> 1u) {
+        if (lid < stride) {
+            same_parts[lid] = same_parts[lid] + same_parts[lid + stride];
+            shifted_parts[lid] = shifted_parts[lid] + shifted_parts[lid + stride];
+            far_parts[lid] = far_parts[lid] + far_parts[lid + stride];
+            valid_parts[lid] = valid_parts[lid] + valid_parts[lid + stride];
+        }
+        workgroupBarrier();
+    }
+    if (lid == 0u) {
+        let same = same_parts[0];
+        let shifted = shifted_parts[0];
+        let far = far_parts[0];
+        let votes = valid_parts[0];
+        field_analysis[0] = same;
+        field_analysis[1] = shifted;
+        field_analysis[2] = votes;
+        field_analysis[3] = far;
+        // The picture's mode (0 blend, 1 weave, 2 hold the even field) is kept from present to present: weave and hold sit half a
+        // console line apart, so a per-present decision that flips on a still menu shook the whole screen. A new mode is taken only
+        // after it was seen on 6 presents in a row, and the duplicate test has a margin (65 % to enter hold, 80 % to leave it).
+        let mode = field_analysis[4];
+        let limit = select(65u, 80u, mode == 2u);
+        var seen = 1u;
+        if (votes < 16u) { seen = 0u; }
+        else if (shifted * 100u < same * limit || far * 100u < same * limit) { seen = 2u; }
+        if (seen == mode) {
+            field_analysis[6] = 0u;
+        } else if (seen == field_analysis[5]) {
+            let count = field_analysis[6] + 1u;
+            if (count >= 6u) { field_analysis[4] = seen; field_analysis[6] = 0u; } else { field_analysis[6] = count; }
+        } else {
+            field_analysis[5] = seen;
+            field_analysis[6] = 1u;
+        }
+    }
+}
+
 // The colour of one source pixel (no blending between pixels): the cheap read the edge test uses.
 fn scene_texel(x: i32, y: i32) -> vec3<f32> {
-    var c = texel(blit.current, x, y).rgb;
-    if (blit.blend != 0u) { c = (c + texel(blit.previous, x, y).rgb) * 0.5; }
-    return c;
+    let c = texel(blit.current, x, y).rgb;
+    if (blit.blend == 0u) { return c; }
+    let parity = blit.field & 1u;
+    let scale = max(blit.field >> 8u, 1u);
+    let shift = i32(blit.reserved1) * i32(scale);
+    // Anchor both fields to the even field's vertical coordinate y so even and odd presents never bob up and down.
+    // On even frames (parity == 0): current is even (y), previous is odd (shifted by `shift` to align with even).
+    // On odd frames  (parity == 1): previous is even (y), current is odd (shifted by `shift` to align with even).
+    let even_px = select(c, texel(blit.previous, x, y).rgb, parity != 0u);
+    let odd_px = select(texel(blit.previous, x, y + shift).rgb, texel(blit.current, x, y + shift).rgb, parity != 0u);
+    let blended = (even_px + odd_px) * 0.5;
+    if (blit.blend == 1u) { return blended; }
+
+    // Pure current-field sample anchored to even vertical coordinate y: zero double-frame ghosting or motion blur
+    // when running / panning the camera, while staying vertically locked across even and odd fields.
+    let cur_aligned = select(even_px, odd_px, parity != 0u);
+    let my = select(y, y + shift, parity != 0u);
+    let delta = temporal_delta(texel(blit.current, x, my).rgb, texel(blit.same_parity, x, my).rgb);
+    let motion = smoothstep(4.0 / 255.0, 16.0 / 255.0, delta);
+    let console_row = u32(clamp(y, 0, i32(blit.height) - 1)) / scale;
+    let woven = select(odd_px, even_px, (console_row & 1u) == 0u);
+    // A repeated half-height picture has a much closer shifted opposite field than a complementary one. The compute pass
+    // decides for the whole picture, kept steady over presents (analyze): weave real even/odd detail, or hold the even
+    // reference without combing a repeated one; use cur_aligned while too little of the picture is still to tell.
+    let mode = field_analysis[4];
+    if (mode == 0u) { return cur_aligned; }
+    let stable = select(woven, even_px, mode == 2u);
+    return mix(stable, cur_aligned, motion);
 }
 
 fn edge_aa(uv: vec2<f32>, center: vec3<f32>) -> vec3<f32> {

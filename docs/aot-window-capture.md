@@ -54,6 +54,28 @@ compiled, registered, and loaded by the matching runner. A successful
 translation alone is not proof that the cache covers all runtime code or that
 its entry checks match the game state.
 
+The main build's `--overlays` option reads `.bin` images recursively. Keep
+offline-extracted images in a subfolder such as `overlays/disc1`: the runtime
+and `windows.py trim` bound only the top-level live-capture cache, so they leave
+these known disc images in place for every later build. Offline images use the
+same after-return leaf-function search as live whole-window translation. Words
+in the main executable's data that point into an overlay are also validated
+through `Search::candidates`, using the same analysis as live translation. For
+`MWo3` images, the static-initializer table also supplies entry points. RAM
+captures use one window per aligned base, capped by the largest slot end but
+stopped before the next nested base, rather than a fixed 256 KiB cap. Trimming
+expands the cache limits to fit the ELF's declared slots. Only that offline
+explore/trim path expands limits: the runner keeps its 8-per-base, 32-total,
+16 MiB live-cache bounds and 256 KiB live window cap. Offline reads include only
+one nested directory level. Their file and byte bounds are the larger of 128
+files/64 MiB and the ELF-derived total-file/byte trim limits, so trimming cannot
+leave an input set the recompiler rejects; conflicting stems with different
+bytes are rejected. `MWo3` heuristic analysis is limited
+to the text section; initializer entries outside it are admitted only when
+`tentative()` proves they are code (the separate `.init` section). Weak entries
+have per-entry soft head checks so a changed guess does not invalidate the rest
+of its module.
+
 Run `python scripts/test_live_image.py <path-to-eerecomp>` for a synthetic
 smoke test of successful translation and rejection of a wrong image name. It
 uses no disc, BIOS, saved game, or captured title data.

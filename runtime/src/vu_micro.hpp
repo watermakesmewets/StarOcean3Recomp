@@ -25,5 +25,7 @@ std::uint64_t runaway_kicks();
 void runaway_summary();
 // The GIF tags a kick at `address` walks through, one line each (what the report of the first such packet shows).
 std::string describe_packet(std::uint32_t address);
+// Single-thread PS2_TRACE_GIF_BAD diagnostics for the current kick.
+void trace_bad_kick(std::uint32_t reg, std::uint64_t lo, std::uint64_t hi);
 
 }

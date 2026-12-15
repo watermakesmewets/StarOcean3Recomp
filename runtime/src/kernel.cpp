@@ -1368,6 +1368,16 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
     }
     case 0x7E: ret(c, 0); break;
     case 0x7F: ret(c, kRamSize); break;
+    case 0x80: {
+        // Above the BIOS's own table (0x00-0x7F): only newer system software has it. Star Ocean 3 reads rom0:ROMVER, and when the
+        // date is after 2001-06-08 calls it (a GS display-offset query of the newer libraries, as far as is known); 0, as the
+        // default below always answered, makes the game keep its own values. Known, so it is logged once instead of every call.
+        static bool told = false;
+        if (!told) std::fprintf(stderr, "[sys] syscall 0x80 (newer-BIOS query) from 0x%08X: answered 0, as before (logged once)\n", pc);
+        told = true;
+        ret(c, 0);
+        break;
+    }
     default:
         std::fprintf(stderr, "[sys] unhandled syscall 0x%02X from 0x%08X\n", n, pc);
         ret(c, 0);
